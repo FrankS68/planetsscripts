@@ -78,3 +78,19 @@ test("Rückgängig nur, solange das Schiff unverändert ist", () => {
     s.warp = 5;
     assert.throws(() => undoStep(record), /inzwischen geändert/);
 });
+
+test("im Schlepp: Fracht an den Frachter, Treibstoff und Kurs an den Schlepper", () => {
+    const s = { ...ship(), warp: 9, targetx: 50 };
+    const tug = { ...ship(), id: 46 };
+    const p = planet();
+    const before = JSON.stringify([s, tug, p]);
+    const step = firstStep(state({}, { ship: { id: 7, warp: 9, tug: { id: 46 } } }));
+    assert.equal(step.tug, 46);
+    const record = applyStep(s, p, step, limits, tug);
+    assert.deepEqual([s.clans, s.neutronium, s.warp, s.targetx], [90, 5, 0, 0]);
+    assert.deepEqual([tug.clans, tug.neutronium, tug.warp, tug.targetx], [0, 25, 9, 80]);
+    undoStep(record);
+    s.changed = tug.changed = p.changed = 0;
+    assert.equal(JSON.stringify([s, tug, p]), before);
+    assert.throws(() => applyStep(s, p, step, limits, { ...tug, x: 9 }), /selben Ort/);
+});

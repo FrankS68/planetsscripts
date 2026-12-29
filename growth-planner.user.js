@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Planets.nu - Growth Planner
 // @namespace    planetsscripts
-// @version      0.3.0
+// @version      0.4.0
 // @description  Zeigt pro Planet, was das Wachstum bremst, was fehlt, was übrig ist, und schlägt Steuern, Fabriken, Minen und Frachtertouren vor. Ändert Spieldaten nur beim Klick auf „Übernehmen“.
 // @license      Apache-2.0
 // @homepageURL  https://github.com/FrankS68/planetsscripts
@@ -544,7 +544,7 @@
             const legs = new Map();
             function leg(ship, from, to) {
                 // Die Gefahr hängt vom Rumpf ab, die Flugzeit vom Tempo.
-                const kind = ship.hull + ship.speed;
+                const kind = ship.hull + ship.speed + (ship.tug ? "+" + ship.tug.hull : "");
                 let known = legs.get(kind);
                 if (!known) legs.set(kind, (known = new Map()));
                 const key = ((from.x * 1e4 + from.y) * 1e4 + to.x) * 1e4 + to.y;
@@ -884,19 +884,23 @@
             }
         }
         return {
-            ship: state.ship.id, planet: place ? place.id : 0, moves, warp: state.ship.warp,
+            ship: state.ship.id, tug: state.ship.tug ? state.ship.tug.id : 0, planet: place ? place.id : 0, moves, warp: state.ship.warp,
             target: target && { id: target.id, x: target.x, y: target.y },
         };
     }
 
     // Führt einen Schritt an den Spielobjekten aus: erst alles prüfen, dann
     // ändern. Wirft bei jedem Problem einen Fehler, ohne etwas zu ändern.
-    // limits: { room, tank } des Schiffs.
+    // limits: Laderaum des Schiffs und Tank des Schiffs, das fliegt.
+    // tug: Schlepper. Er bekommt Treibstoff, Ziel und Warp, der Frachter die Fracht.
     const LOADS = [...GOODS, "neutronium"];
     const courseOf = (ship) => ({ x: ship.targetx, y: ship.targety, warp: ship.warp, waypoints: ship.waypoints });
     const sameCourse = (a, b) => a.x === b.x && a.y === b.y && a.warp === b.warp && (a.waypoints || []).length === (b.waypoints || []).length;
 
-    function applyStep(ship, planet, step, limits) {
+    function applyStep(ship, planet, step, limits, tug = null) {
+        const flying = tug || ship;
+        const holder = (g) => (g === "neutronium" ? flying : ship);
+        if (tug && (tug.x !== ship.x || tug.y !== ship.y)) throw new Error("Schlepper und Frachter stehen nicht am selben Ort");
         const moving = LOADS.filter((g) => step.moves[g] !== 0);
         if (moving.length && (!planet || planet.x !== ship.x || planet.y !== ship.y || planet.ownerid !== ship.ownerid))
             throw new Error("Schiff steht nicht an einem eigenen Planeten");
@@ -904,45 +908,47 @@
             const n = step.moves[g];
             if (!Number.isInteger(n)) throw new Error("ungültige Menge");
             if (n > 0 && planet[g] < n) throw new Error("auf dem Planeten ist zu wenig " + LOAD_NAMES[g]);
-            if (n < 0 && ship[g] < -n) throw new Error("an Bord ist zu wenig " + LOAD_NAMES[g]);
+            if (n < 0 && holder(g)[g] < -n) throw new Error("an Bord ist zu wenig " + LOAD_NAMES[g]);
         }
         if (CARGO.reduce((sum, g) => sum + step.moves[g], 0) > limits.room) throw new Error("der Laderaum reicht nicht");
-        if (step.moves.neutronium > 0 && ship.neutronium + step.moves.neutronium > limits.tank) throw new Error("der Tank reicht nicht");
+        if (step.moves.neutronium > 0 && flying.neutronium + step.moves.neutronium > limits.tank) throw new Error("der Tank reicht nicht");
         if (step.moves.megacredits > 0 && ship.megacredits + step.moves.megacredits > MAX_SHIP_MC) throw new Error("mehr als " + MAX_SHIP_MC + " MC passen nicht an Bord");
 
-        const before = courseOf(ship);
+        const ships = tug ? [ship, tug] : [ship];
+        const before = ships.map(courseOf);
         for (const g of moving) {
             planet[g] -= step.moves[g];
-            ship[g] += step.moves[g];
+            holder(g)[g] += step.moves[g];
         }
         if (step.target) {
-            ship.targetx = step.target.x;
-            ship.targety = step.target.y;
-            ship.waypoints = [];
-            ship.warp = step.warp;
+            Object.assign(flying, { targetx: step.target.x, targety: step.target.y, waypoints: [], warp: step.warp });
+            // Ein Frachter mit eigenem Kurs und Tempo könnte sich losreißen.
+            if (tug) Object.assign(ship, { targetx: ship.x, targety: ship.y, waypoints: [], warp: 0 });
         }
-        ship.changed = 1;
+        for (const s of ships) s.changed = 1;
         if (moving.length) planet.changed = 1;
-        return { ship, planet: moving.length ? planet : null, moves: { ...step.moves }, before, after: courseOf(ship), hold: LOADS.map((g) => ship[g]) };
+        return {
+            ship, tug, ships, planet: moving.length ? planet : null, moves: { ...step.moves }, before,
+            after: ships.map(courseOf), hold: ships.map((s) => LOADS.map((g) => s[g])),
+        };
     }
 
-    // Nimmt applyStep zurück. Nur, solange am Schiff nichts weiter geändert wurde.
+    // Nimmt applyStep zurück. Nur, solange an den Schiffen nichts weiter geändert wurde.
     function undoStep(record) {
-        const { ship, planet, moves } = record;
-        if (!sameCourse(courseOf(ship), record.after) || LOADS.some((g, i) => ship[g] !== record.hold[i]))
-            throw new Error("das Schiff wurde inzwischen geändert");
+        const { ship, tug, ships, planet, moves } = record;
+        const same = (s, i) => sameCourse(courseOf(s), record.after[i]) && LOADS.every((g, k) => s[g] === record.hold[i][k]);
+        if (!ships.every(same)) throw new Error("das Schiff wurde inzwischen geändert");
         for (const g of LOADS)
             if (planet && moves[g] < 0 && planet[g] < -moves[g]) throw new Error("auf dem Planeten ist zu wenig " + LOAD_NAMES[g]);
         for (const g of LOADS) {
             if (!planet || !moves[g]) continue;
             planet[g] += moves[g];
-            ship[g] -= moves[g];
+            (g === "neutronium" && tug ? tug : ship)[g] -= moves[g];
         }
-        ship.targetx = record.before.x;
-        ship.targety = record.before.y;
-        ship.warp = record.before.warp;
-        ship.waypoints = record.before.waypoints;
-        ship.changed = 1;
+        ships.forEach((s, i) => {
+            const { x, y, warp, waypoints } = record.before[i];
+            Object.assign(s, { targetx: x, targety: y, warp, waypoints, changed: 1 });
+        });
         if (planet) planet.changed = 1;
     }
 
@@ -982,7 +988,8 @@
         ["vgap.myships / getHull / getEngine", () => Array.isArray(vgap.myships) && isFn(vgap.getHull) && isFn(vgap.getEngine)],
         ["vgap.getSphereDistance / getPath / getSpeed / getXV / getFuelUsage", () =>
             ["getSphereDistance", "getPath", "getSpeed", "getXV", "getFuelUsage"].every((name) => isFn(vgap[name]))],
-        ["vgap.sh.freeCargo", () => !!vgap.sh && isFn(vgap.sh.freeCargo)],
+        ["vgap.sh.freeCargo / getMass / isTowTarget", () =>
+            !!vgap.sh && isFn(vgap.sh.freeCargo) && isFn(vgap.getMass) && isFn(vgap.isTowTarget)],
         ["vgap.deathPathSegment / allied / gameUsesWarpWells", () =>
             isFn(vgap.deathPathSegment) && isFn(vgap.allied) && isFn(vgap.gameUsesWarpWells)],
         ["vgap.map.draw / ctx / screenX / screenY", () =>
@@ -1064,15 +1071,17 @@
             if (!ship) throw new Error("Schiff nicht gefunden");
             if (vgap.transferScreenOpen) throw new Error("erst das Fenster zum Umladen schließen");
             if (MISSIONS_THAT_STEER.includes(ship.mission)) throw new Error("der Auftrag des Schiffs bestimmt seinen Kurs, erst den Auftrag ändern");
-            if (vgap.isTowTarget(ship.id)) throw new Error("das Schiff wird geschleppt");
-            if (ship.automation && ship.automation.goal && ship.automation.goal.goal > 0) throw new Error("der Autopilot des Schiffs ist an");
+            const tug = vgap.isTowTarget(ship.id) || null;
+            if ((tug ? tug.id : 0) !== step.tug) throw new Error("der Schlepper des Schiffs ist ein anderer");
+            if (tug && vgap.isTowTarget(tug.id)) throw new Error("der Schlepper wird selbst geschleppt");
+            if ([ship, tug].some((s) => s && s.automation && s.automation.goal && s.automation.goal.goal > 0)) throw new Error("der Autopilot des Schiffs ist an");
             if (step.target) {
                 const end = {};
                 vgap.getSphereDistance(ship.x, ship.y, step.target.x, step.target.y, end);
                 if (end.x !== step.target.x || end.y !== step.target.y) throw new Error("der Weg geht über den Kartenrand, bitte selbst setzen");
             }
             const planet = step.planet ? vgap.myplanets.find((p) => p.id === step.planet) : null;
-            const record = applyStep(ship, planet, step, { room: vgap.sh.freeCargo(ship), tank: vgap.getHull(ship.hullid).fueltank });
+            const record = applyStep(ship, planet, step, { room: vgap.sh.freeCargo(ship), tank: vgap.getHull((tug || ship).hullid).fueltank }, tug);
             game.refreshScreens(record);
             return record;
         },
@@ -1081,10 +1090,10 @@
             undoStep(record);
             game.refreshScreens(record);
         },
-        refreshScreens({ ship, planet }) {
+        refreshScreens({ ships, planet }) {
             try {
                 vgap.loadWaypoints();
-                if (vgap.shipScreenOpen && vgap.shipScreen.ship === ship) vgap.shipScreen.refresh();
+                if (vgap.shipScreenOpen && ships.includes(vgap.shipScreen.ship)) vgap.shipScreen.refresh();
                 if (planet && vgap.planetScreenOpen && vgap.planetScreen.planet === planet) vgap.planetScreen.refresh();
             } catch (e) {
                 console.warn("[" + PLUGIN_NAME + "] Anzeige nicht aufgefrischt", e);
@@ -1092,7 +1101,7 @@
         },
 
         // Speichert wie der Client. done(null) bei Erfolg, sonst done(Grund).
-        save({ ship, planet }, done) {
+        save({ ships, planet }, done) {
             const attempt = (again) => {
                 let result;
                 try {
@@ -1106,7 +1115,7 @@
             const send = (again) =>
                 vgap.save(() => {
                     // Lief schon ein Speichern, war diese Änderung noch nicht dabei.
-                    if (again && (ship.changed === 1 || (planet && planet.changed === 1))) attempt(false);
+                    if (again && (ships.some((s) => s.changed === 1) || (planet && planet.changed === 1))) attempt(false);
                     else done(null);
                 }, (error) => done(String(error)));
             attempt(true);
@@ -1121,12 +1130,19 @@
                 if (!hull || !(hull.cargo >= 20) || CONVERTER_HULLS.includes(s.hullid)) continue;
                 if (!armedToo && (hull.beams > 0 || hull.launchers > 0 || hull.fighterbays > 0)) continue;
                 if (s.mission === MISSION_TOW && s.mission1target > 0) continue;
-                const warp = bestWarp(s);
+                // Im Schlepp zählen Antrieb, Tank und Kurs des Schleppers. Schleppen
+                // können nur Schiffe mit mindestens zwei Triebwerken.
+                let tug = vgap.isTowTarget(s.id);
+                if (tug && !(vgap.getHull(tug.hullid).engines > 1)) tug = null;
+                const f = tug || s;
+                const flyingHull = vgap.getHull(f.hullid);
+                const warp = bestWarp(f);
                 list.push({
                     id: s.id, name: s.name || hull.name, hull: hull.name, x: s.x, y: s.y,
-                    warp, speed: warp > 0 ? vgap.getSpeed(warp, s.hullid) : 0, currentSpeed: vgap.getSpeed(s.warp, s.hullid),
-                    route: s.warp > 0 ? vgap.getPath(s).map((part) => ({ x: part.x2, y: part.y2 })) : [],
-                    fuel: s.neutronium, tank: hull.fueltank, room: Math.max(0, vgap.sh.freeCargo(s)),
+                    tug: tug && { id: tug.id, name: tug.name || flyingHull.name, hull: flyingHull.name, raw: tug },
+                    warp, speed: warp > 0 ? vgap.getSpeed(warp, f.hullid) : 0, currentSpeed: vgap.getSpeed(f.warp, f.hullid),
+                    route: f.warp > 0 ? vgap.getPath(f).map((part) => ({ x: part.x2, y: part.y2 })) : [],
+                    fuel: f.neutronium, tank: flyingHull.fueltank, room: Math.max(0, vgap.sh.freeCargo(s)),
                     hold: Object.fromEntries(GOODS.map((g) => [g, Math.max(0, s[g] || 0)])),
                     skip: skipped.has(s.id), raw: s,
                 });
@@ -1163,8 +1179,17 @@
         captureRadius: (place) => (travel.wellRadius(place) ? 3 : 0),
         fuelUse(ship, goods, fuel, distance) {
             if (!(distance > 0)) return 0;
-            const copy = { ...ship.raw, mission: 0, mission1target: 0, friendlycode: "", warp: ship.warp, neutronium: fuel };
+            const plain = { mission: 0, mission1target: 0, friendlycode: "", warp: ship.warp };
+            const copy = { ...ship.raw, ...plain };
             for (const g of GOODS) copy[g] = goods[g];
+            if (ship.tug) {
+                // Der Schlepper verbraucht für beide Massen. Clans wiegen 1 kt,
+                // deshalb steckt die Masse des Frachters hier in ihnen.
+                const tug = { ...ship.tug.raw, ...plain, neutronium: fuel };
+                tug.clans += vgap.getMass(copy, true);
+                return vgap.getFuelUsage(0, 0, distance, 0, tug);
+            }
+            copy.neutronium = fuel;
             return vgap.getFuelUsage(0, 0, distance, 0, copy);
         },
         // "deadly": Sternhaufen, Schwarzes Loch, Trümmerfeld. "mines": bekanntes fremdes Minenfeld.
@@ -1173,6 +1198,8 @@
             vgap.getSphereDistance(a.x, a.y, b.x, b.y, end); // am Kartenrand der kürzere Weg
             const to = Number.isFinite(end.x) ? end : b;
             if (vgap.deathPathSegment(vgap.getHull(ship.raw.hullid), a.x, a.y, to.x, to.y)) return "deadly";
+            // Durch ein Trümmerfeld lässt sich gar nichts schleppen.
+            if (ship.tug && (vgap.debrisdisks || []).some((d) => distanceToLine(d, a, to) <= d.debrisdisk + 1)) return "deadly";
             const mines = (vgap.minefields || []).some((m) => m.ownerid !== vgap.player.id && m.units !== 0 &&
                 !vgap.allied(m.ownerid) && distanceToLine(m, a, to) < m.radius);
             return mines ? "mines" : null;
@@ -1481,7 +1508,7 @@
     function tourHtml(state, tour, index) {
         const fuelAt = (place) => {
             const found = tour.refuel.list.find((f) => f.place === place);
-            return found ? found.amount + " Neu tanken" : "";
+            return found ? found.amount + " Neu tanken" + (state.ship.tug ? " (Schiff " + state.ship.tug.id + ")" : "") : "";
         };
         const step = (turn, text) => "<div class='gp-step'><b>" + (turn === 0 ? "Jetzt" : "Zug +" + turn) + "</b> " + escapeHtml(text) + "</div>";
         const has = (goods) => GOODS.some((g) => goods[g] > 0);
@@ -1528,6 +1555,8 @@
                 Math.round(state.tours[0].score) + "/Zug</span>" : "") +
             (undoable.some((u) => u.ship.id === s.id) ? "<button class='gp-undo'>rückgängig</button>" : "") +
             "<button class='gp-skip'>" + (s.skip ? "einplanen" : "auslassen") + "</button></div>";
+        if (s.tug)
+            html += "<div class='gp-step'><b>Gezogen von</b> " + escapeHtml("Schiff " + s.tug.id + " " + s.tug.name) + ", " + Math.round(s.speed) + " Lj je Zug</div>";
         if (state.heading) {
             const goods = state.heading.goods;
             html += "<div class='gp-step'><b>Unterwegs</b> nach " +

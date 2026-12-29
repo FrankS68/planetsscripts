@@ -42,8 +42,12 @@ Installationsseite. Neue Versionen holt Tampermonkey danach selbst. Beides klapp
 - **Vorschlag je Schiff:** wo laden, wie viel Neutronium tanken, wohin fliegen, was abladen. Bis zu drei Touren
   hintereinander mit je bis zu vier Halten. „Diesen Zug losschicken“ steht oben.
 - **Frachter** sind unbewaffnete eigene Schiffe mit mindestens 20 kt Laderaum. Merlin, Raffinerie und Schiffe, die
-  schleppen, bleiben außen vor. Bewaffnete lassen sich in den Einstellungen dazunehmen. **auslassen** nimmt ein
+  schleppen, laden selbst nichts. Bewaffnete lassen sich in den Einstellungen dazunehmen. **auslassen** nimmt ein
   Schiff dauerhaft aus der Planung (je Spiel gemerkt).
+- **Schleppen:** Zieht ein eigenes Schiff mit mindestens zwei Triebwerken den Frachter (Auftrag „Tow“, beide am selben
+  Ort), plant das Skript beide als Einheit: Tempo, Tank und Verbrauch des Schleppers, Laderaum des Frachters. BR4, BR5
+  und Meteor fliegen doppelt so weit (Warp 9: 162 Lj). Den Schleppauftrag gibst du selbst, das Skript
+  schlägt keine Schlepper vor.
 - **Unterwegs:** Laufende Flugbefehle bleiben gültig. Die Fracht zählt am Ziel als geliefert, geplant wird erst ab
   der Ankunft. Fliegt ein Schiff zu einem Ziel ohne eigenen Planeten, wird es nicht verplant.
 - **Auswahl:** Eingeplant wird immer die Tour mit dem größten Nutzen je Flugzug (Mehrertrag bis zum Ende des
@@ -64,7 +68,9 @@ Installationsseite. Neue Versionen holt Tampermonkey danach selbst. Beides klapp
 - Vor dem Ändern wird neu gerechnet. Weicht der Vorschlag vom angezeigten ab oder fehlen Ladung, Platz oder
   Treibstoff, bleibt alles, wie es ist.
 - Gesperrt bei: vergangenem Zug, beendetem oder nur zum Ansehen geöffnetem Spiel, Academy, offenem Umladefenster,
-  Autopilot, geschlepptem Schiff, Weg über den Kartenrand und den Aufträgen Landen, Schleppen und Abfangen.
+  Autopilot, Weg über den Kartenrand und den Aufträgen Landen, Schleppen und Abfangen.
+- Im Schlepp geht die Fracht an den Frachter, Treibstoff, Ziel und Warp an den Schlepper. Der Frachter bekommt Warp 0,
+  damit er sich nicht losreißt.
 - **rückgängig** geht bis zum Neuladen des Zugs, solange am Schiff nichts weiter geändert wurde.
 
 **Grenzen:** Der Treibstoff geht in die Machbarkeit ein, nicht in den Nutzen. Neue Planeten zu besiedeln plant das
