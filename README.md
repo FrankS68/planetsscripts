@@ -11,6 +11,38 @@ Userscripts / Plugins für [Planets.nu](https://planets.nu).
    Inhalt einfügen.
 3. Ein Spiel auf planets.nu öffnen bzw. neu laden.
 
+## Growth Planner
+
+`growth-planner.user.js` fügt unten links auf der Karte den Knopf **Wachstum** hinzu. Er zeigt für
+jeden eigenen Planeten, was das Wachstum bremst, was fehlt und was übrig ist, und schlägt Steuersätze,
+Fabriken und Minen vor. Das Skript **liest nur**: Es ändert, speichert und sendet nichts im Spiel.
+
+- **Reihenfolge:** Planeten in Gefahr zuerst, dann nach Mehrertrag je Zug (MC + Supplies + kt Mineralien,
+  1:1 gezählt), wenn der Bedarf gedeckt wäre.
+- **Fehlt:** Clans bis zum Ziel (Fabriken und Minen besetzt, Eingeborenensteuer ganz eingesammelt) und das
+  Baumaterial dafür. Was der Planet in 3 Zügen selbst schafft, zählt nicht.
+- **Übrig:** was abgeholt werden kann. Bei Clans nur, was in einem Zug nachwächst oder über dem Klimalimit
+  liegt. Planeten mit Sternenbasis behalten MC und Mineralien.
+- **Steuern:** Das Skript spielt drei Pläne (keine Steuer, Zufriedenheit halten, bis 100 steigen lassen und
+  dann kräftig) 20 Züge weiter und nimmt den besten für das gewählte Ziel. Unter 70 Zufriedenheit fällt es
+  dabei nicht.
+- **Ziel:** Ausgewogen, Bevölkerung, Megacredits oder Mineralien / Sternenbasis. Wie viel ein Clan in MC
+  zählt, sind Faustwerte (`GOALS` im Skript).
+- Klick auf den Namen wählt den Planeten auf der Karte, **+** zeigt Einzelheiten.
+
+**Grenzen:** Fracht auf Schiffen und schon laufende Lieferungen zählen nicht mit. Verteidigung wird nicht
+vorgeschlagen. Neu entstehende Mineralien im Boden sind nicht eingerechnet. Für die Horwasp rechnet das
+Skript nicht. Für den Knopf muss ein Spiel mit aktuellem Zug offen sein.
+
+Die Formeln kommen aus dem Spielclient (`vgap.pred`, `vgap.pl` und andere). Fehlt nach einem Client-Update
+etwas, meldet das Panel es und die Planung schaltet sich ab.
+
+Tests: `node --test` (ohne Browser, mit vereinfachten Formeln).
+
+Lizenz dieses Skripts: Apache 2.0 (`licenses/Apache-2.0.txt`). Gerüst und Knopfleiste stammen aus dem
+[Planets Turn Checker](https://github.com/derblondehans/Planets-Turn-Checker) von derblondehans, die Änderungen
+stehen im Kopf des Skripts.
+
 ## Neues Plugin anlegen
 
 1. `template.user.js` kopieren, z. B. nach `mein-plugin.user.js`.
