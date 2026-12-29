@@ -13,7 +13,7 @@ const state = (tour, over) => ({
     tours: [{ begin: 0, from: { place: A }, pickup: A, approach: { distance: 0 }, loaded: goods({ clans: 90 }), unloaded: null,
         refuel: { list: [{ place: A, amount: 20 }] }, stops: [stop(B, 80, { clans: 90 })], ...tour }], ...over,
 });
-const ship = () => ({ id: 7, ownerid: 4, x: 0, y: 0, targetx: 0, targety: 0, warp: 0, waypoints: [], changed: 0, neutronium: 5, ...goods() });
+const ship = () => ({ id: 7, ownerid: 4, x: 0, y: 0, targetx: 0, targety: 0, warp: 0, waypoints: [], mission: 0, mission1target: 0, mission2target: 0, changed: 0, neutronium: 5, ...goods() });
 const planet = (over) => ({ id: 1, ownerid: 4, x: 0, y: 0, changed: 0, neutronium: 100, ...goods({ clans: 1000, megacredits: 500 }), ...over });
 const limits = { room: 200, tank: 250 };
 
@@ -102,4 +102,15 @@ test("Zwischenhalte werden zu Wegpunkten, das Ziel kommt zuletzt", () => {
     assert.deepEqual([s.targetx, s.targety, s.waypoints], [30, 5, [{ x: 60, y: 5 }, { x: 80, y: 0 }]]);
     undoStep(record);
     assert.deepEqual(s.waypoints, []);
+});
+
+test("vorgeschlagener Schlepper: Auftrag setzen und zurücknehmen", () => {
+    const s = ship();
+    const tug = { ...ship(), id: 46, mission: 8 };
+    const step = { ...firstStep(state({}, { ship: { id: 7, warp: 9, tug: { id: 46 } }, pairing: {} })) };
+    assert.equal(step.tow, true);
+    const record = applyStep(s, planet(), step, limits, tug);
+    assert.deepEqual([tug.mission, tug.mission1target, s.mission], [6, 7, 0]);
+    undoStep(record);
+    assert.deepEqual([tug.mission, tug.mission1target], [8, 0]);
 });

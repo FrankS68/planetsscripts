@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Planets.nu - Growth Planner
 // @namespace    planetsscripts
-// @version      0.5.1
+// @version      0.6.0
 // @description  Zeigt pro Planet, was das Wachstum bremst, was fehlt, was übrig ist, und schlägt Steuern, Fabriken, Minen und Frachtertouren vor. Ändert Spieldaten nur beim Klick auf „Übernehmen“.
 // @license      Apache-2.0
 // @homepageURL  https://github.com/FrankS68/planetsscripts
@@ -463,6 +463,8 @@
     const EXTRA_STOP = 0.6; // ein weiterer Halt muss je Zug mindestens so viel vom Schnitt der Tour bringen
     const MIN_SCORE = 5; // Nutzen je Zug, unter dem sich ein Flug nicht lohnt
     const FUEL_RESERVE = 2;
+    const TUG_GAIN = 1.15; // so viel besser muss eine Tour mit Schlepper sein
+    const TUG_COMING = 0.9; // für einen Schlepper, der schon zum Frachter fliegt
     const MINE_PENALTY = 0.5; // Touren durch fremde Minenfelder zählen nur halb
 
     // Einmaliger Wert je Einheit an einer Sternenbasis, in MC. Faustwerte.
@@ -561,7 +563,8 @@
         const cargoOf = (goods) => goods.clans + goods.supplies + goods.duranium + goods.tritanium + goods.molybdenum;
 
         // rows: Ergebnis von analyseAll. ships: siehe game.freighters().
-        function plan(rows, ships) {
+        // tugs: freigegebene Schlepper, siehe game.tugs().
+        function plan(rows, ships, tugs = []) {
             const places = new Map();
             for (const row of rows)
                 places.set(row.planet.id, {
@@ -646,8 +649,9 @@
             const burned = new Map();
             function burn(ship, goods, fuel, distance) {
                 if (!(distance > 0)) return 0;
-                let known = burned.get(ship.id);
-                if (!known) burned.set(ship.id, (known = new Map()));
+                const who = ship.tug ? ship.id + ":" + ship.tug.id : ship.id;
+                let known = burned.get(who);
+                if (!known) burned.set(who, (known = new Map()));
                 const key = distance * 1e6 + cargoOf(goods) + fuel;
                 let used = known.get(key);
                 if (used === undefined) {
@@ -766,7 +770,7 @@
                 if (unloaded) for (const g of GOODS) aboardAtStart[g] -= unloaded[g];
                 let tour = {
                     pickup, start, approach, unloaded, hold: { ...aboardAtStart }, loaded: empty(),
-                    room: state.room + (unloaded ? cargoOf(unloaded) : 0), stops: [], value: 0, turns: approach.turns, effort: effort(approach), mines: approach.danger === "mines", refuel: null, score: 0,
+                    room: state.room + (unloaded ? cargoOf(unloaded) : 0), stops: [], value: 0, turns: approach.turns, effort: effort(approach) + (state.tours.length ? 0 : state.wait || 0), mines: approach.danger === "mines", refuel: null, score: 0,
                 };
                 const refused = new Set();
                 while (tour.stops.length < MAX_STOPS) {
@@ -841,6 +845,62 @@
                 return best;
             }
 
+            // ---------- Schlepper ----------
+
+            const freeTugs = new Set(tugs);
+
+            // Zieht "tug" den Frachter: derselbe Zustand mit Tempo und Tank des
+            // Schleppers, ab dem Zug, in dem beide am selben Ort sind.
+            function withTug(state, tug) {
+                const pairing = { tug, arrival: 0, leg: null, amount: 0, place: null, coming: false };
+                let fuel = tug.fuel;
+                if (tug.route.length) {
+                    const trip = follow(tug, tug.hold, fuel);
+                    if (!state.place || at(trip.end) !== state.place) return null;
+                    Object.assign(pairing, { arrival: trip.turn, coming: true });
+                    fuel = trip.fuel;
+                } else if (tug.x !== state.x || tug.y !== state.y) {
+                    if (!state.place) return null;
+                    const way = leg(tug, tug, state.place);
+                    if (way.danger === "deadly") return null;
+                    const here = all.find((p) => p.x === tug.x && p.y === tug.y) || null;
+                    const need = fuelFor(tug, [{ distance: way.distance, goods: tug.hold }]);
+                    const amount = Math.max(0, need - fuel);
+                    if (need > tug.tank || amount > (here ? here.fuel : 0)) return null;
+                    Object.assign(pairing, { arrival: way.turns, leg: way, amount, place: here });
+                    fuel += amount;
+                    fuel -= burn(tug, tug.hold, fuel, way.distance);
+                }
+                const turn = Math.max(state.turn, pairing.arrival);
+                const { warp, speed, tank } = tug;
+                return {
+                    ...state, fuel, turn, wait: turn - state.turn, pairing,
+                    ship: { ...state.ship, warp, speed, tank, tug: { id: tug.id, name: tug.name, hull: tug.hull, raw: tug.raw } },
+                };
+            }
+
+            // Beste Tour, allein oder mit einem freien Schlepper.
+            function bestChoice(state) {
+                const alone = bestFor(state);
+                let best = alone && { tour: alone, unit: null };
+                if (state.tours.length || state.ship.tug) return best;
+                for (const tug of freeTugs) {
+                    const unit = withTug(state, tug);
+                    const tour = unit && bestFor(unit);
+                    if (!tour || tour.score < (alone ? alone.score : 0) * (unit.pairing.coming ? TUG_COMING : TUG_GAIN)) continue;
+                    if (!best || !best.unit || tour.score > best.tour.score) best = { tour, unit };
+                }
+                return best;
+            }
+
+            function takeTug(state, unit) {
+                const { tug, amount, place, leg: way } = unit.pairing;
+                freeTugs.delete(tug);
+                if (amount) place.fuel -= amount;
+                const { ship, fuel, turn, pairing } = unit;
+                Object.assign(state, { ship, fuel, turn, pairing: { ...pairing, to: way && state.place } });
+            }
+
             function commit(state, tour) {
                 const last = tour.stops[tour.stops.length - 1];
                 for (const { place, amount } of tour.refuel.list) place.fuel -= amount;
@@ -865,6 +925,19 @@
             // ---------- Ausgangslage der Schiffe ----------
 
             const at = (point) => all.find((p) => api.distance(p, point) <= api.captureRadius(p)) || null;
+            // Laufender Flugbefehl: Ende, Ankunftszug und Resttreibstoff.
+            function follow(ship, hold, fuel) {
+                let turn = 0;
+                let from = ship;
+                for (const point of ship.route) {
+                    const distance = api.distance(from, point);
+                    turn += Math.max(1, Math.ceil(Math.max(0, distance - (api.wellAt ? api.wellAt(point) : 0)) / Math.max(1, ship.currentSpeed)));
+                    fuel -= burn(ship, hold, Math.max(0, fuel), distance);
+                    from = point;
+                }
+                return { end: from, turn, fuel: Math.max(0, fuel) };
+            }
+
             const states = ships.map((ship) => {
                 const state = {
                     ship, x: ship.x, y: ship.y, place: all.find((p) => api.distance(p, ship) === 0) || null,
@@ -875,16 +948,10 @@
                     state.reason = "kein Antrieb";
                 } else if (ship.route.length) {
                     // Schon unterwegs: Befehl gilt, Fracht zählt am Ziel mit.
-                    const end = ship.route[ship.route.length - 1];
+                    const { end, turn, fuel } = follow(ship, state.hold, state.fuel);
                     const place = at(end);
-                    let from = ship;
-                    for (const point of ship.route) {
-                        const distance = api.distance(from, point);
-                        state.turn += Math.max(1, Math.ceil(Math.max(0, distance - (api.wellAt ? api.wellAt(point) : 0)) / Math.max(1, ship.currentSpeed)));
-                        state.fuel -= burn(ship, state.hold, Math.max(0, state.fuel), distance);
-                        from = point;
-                    }
-                    state.fuel = Math.max(0, state.fuel);
+                    state.turn = turn;
+                    state.fuel = fuel;
                     state.heading = { point: end, place, turn: state.turn };
                     if (!place) {
                         state.usable = false;
@@ -923,12 +990,13 @@
                     if ((state.rank > 0 || state.round !== round) && (!next || state.rank > next.rank)) next = state;
                 if (!next) break;
                 if (next.round !== round) {
-                    next.best = bestFor(next);
-                    next.rank = next.best ? next.best.score : 0;
+                    next.best = bestChoice(next);
+                    next.rank = next.best ? next.best.tour.score : 0;
                     next.round = round;
                     continue;
                 }
-                commit(next, next.best);
+                if (next.best.unit) takeTug(next, next.best.unit);
+                commit(next, next.best.tour);
                 round++;
                 next.rank = Infinity;
                 if (next.tours.length >= MAX_TOURS || next.turn >= settings.planTurns) open.splice(open.indexOf(next), 1);
@@ -977,9 +1045,23 @@
             }
         }
         return {
+            tow: !!state.pairing, // Schleppauftrag erst noch geben
             ship: state.ship.id, tug: state.ship.tug ? state.ship.tug.id : 0, planet: place ? place.id : 0, moves, warp: state.ship.warp,
             target: target && { id: target.id, x: target.x, y: target.y },
             via: (via || []).map((p) => ({ x: p.x, y: p.y })), // Zwischenhalte vor dem Ziel
+        };
+    }
+
+    // Schickt den vorgeschlagenen Schlepper zum Frachter, sonst null.
+    function tugStep(state) {
+        const { pairing } = state;
+        if (!pairing || !pairing.leg) return null;
+        const moves = { neutronium: pairing.amount };
+        for (const g of GOODS) moves[g] = 0;
+        const { id, x, y } = pairing.to;
+        return {
+            tow: false, ship: pairing.tug.id, tug: 0, planet: pairing.place ? pairing.place.id : 0, moves, warp: pairing.tug.warp,
+            target: { id, x, y }, via: pairing.leg.via.map((p) => ({ x: p.x, y: p.y })),
         };
     }
 
@@ -988,8 +1070,10 @@
     // limits: Laderaum des Schiffs und Tank des Schiffs, das fliegt.
     // tug: Schlepper. Er bekommt Treibstoff, Ziel und Warp, der Frachter die Fracht.
     const LOADS = [...GOODS, "neutronium"];
-    const courseOf = (ship) => ({ x: ship.targetx, y: ship.targety, warp: ship.warp, waypoints: ship.waypoints });
-    const sameCourse = (a, b) => a.x === b.x && a.y === b.y && a.warp === b.warp && JSON.stringify(a.waypoints || []) === JSON.stringify(b.waypoints || []);
+    const MISSION_TOW = 6;
+    const COURSE = ["targetx", "targety", "warp", "waypoints", "mission", "mission1target", "mission2target"];
+    const courseOf = (ship) => Object.fromEntries(COURSE.map((key) => [key, ship[key]]));
+    const sameCourse = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
     function applyStep(ship, planet, step, limits, tug = null) {
         const flying = tug || ship;
@@ -1020,6 +1104,7 @@
             // Ein Frachter mit eigenem Kurs und Tempo könnte sich losreißen.
             if (tug) Object.assign(ship, { targetx: ship.x, targety: ship.y, waypoints: [], warp: 0 });
         }
+        if (tug && step.tow) Object.assign(tug, { mission: MISSION_TOW, mission1target: ship.id, mission2target: 0 });
         for (const s of ships) s.changed = 1;
         if (moving.length) planet.changed = 1;
         return {
@@ -1041,8 +1126,7 @@
             (g === "neutronium" && tug ? tug : ship)[g] -= moves[g];
         }
         ships.forEach((s, i) => {
-            const { x, y, warp, waypoints } = record.before[i];
-            Object.assign(s, { targetx: x, targety: y, warp, waypoints, changed: 1 });
+            Object.assign(s, record.before[i], { changed: 1 });
         });
         if (planet) planet.changed = 1;
     }
@@ -1054,7 +1138,7 @@
 
     // Für Tests in Node; im Browser gibt es kein "module".
     if (typeof module !== "undefined" && module.exports) {
-        module.exports = { createPlanner, createTransport, firstStep, applyStep, undoStep, DEFAULT_SETTINGS, GOALS };
+        module.exports = { createPlanner, createTransport, firstStep, tugStep, applyStep, undoStep, DEFAULT_SETTINGS, GOALS };
         return;
     }
 
@@ -1170,7 +1254,12 @@
             if (!ship) throw new Error("Schiff nicht gefunden");
             if (vgap.transferScreenOpen) throw new Error("erst das Fenster zum Umladen schließen");
             if (MISSIONS_THAT_STEER.includes(ship.mission)) throw new Error("der Auftrag des Schiffs bestimmt seinen Kurs, erst den Auftrag ändern");
-            const tug = vgap.isTowTarget(ship.id) || null;
+            let tug = vgap.isTowTarget(ship.id) || null;
+            if (step.tow) {
+                if (tug) throw new Error("das Schiff wird schon geschleppt");
+                tug = vgap.myships.find((s) => s.id === step.tug) || null;
+                if (tug && tug.mission === MISSION_TOW && tug.mission1target > 0) throw new Error("der Schlepper zieht schon ein anderes Schiff");
+            }
             if ((tug ? tug.id : 0) !== step.tug) throw new Error("der Schlepper des Schiffs ist ein anderer");
             if (tug && vgap.isTowTarget(tug.id)) throw new Error("der Schlepper wird selbst geschleppt");
             if ([ship, tug].some((s) => s && s.automation && s.automation.goal && s.automation.goal.goal > 0)) throw new Error("der Autopilot des Schiffs ist an");
@@ -1224,6 +1313,31 @@
             attempt(true);
         },
 
+        // Eigene Schiffe mit doppeltem Tempo (BR4, BR5, Meteor), die schleppen
+        // können. busy: Grund, warum es gerade nicht geht.
+        tugs() {
+            const list = [];
+            for (const s of vgap.myships) {
+                if (!(s.id > 0) || !(vgap.getSpeed(1, s.hullid) > 1)) continue;
+                const hull = vgap.getHull(s.hullid);
+                if (!hull || !(hull.engines > 1)) continue;
+                const warp = bestWarp(s);
+                const route = s.warp > 0 ? vgap.getPath(s).map((part) => ({ x: part.x2, y: part.y2 })) : [];
+                const target = s.mission === MISSION_TOW && s.mission1target > 0 ? s.mission1target : 0;
+                const busy = target ? "schleppt Schiff " + target
+                    : MISSIONS_THAT_STEER.includes(s.mission) && s.mission !== MISSION_TOW ? "hat einen Auftrag, der den Kurs bestimmt"
+                        : vgap.isTowTarget(s.id) ? "wird geschleppt"
+                            : s.automation && s.automation.goal && s.automation.goal.goal > 0 ? "Autopilot ist an"
+                                : warp === 0 ? "kein Antrieb" : null;
+                list.push({
+                    id: s.id, name: s.name || hull.name, hull: hull.name, x: s.x, y: s.y, raw: s, busy, route, warp,
+                    speed: vgap.getSpeed(warp, s.hullid), currentSpeed: vgap.getSpeed(s.warp, s.hullid), fuel: s.neutronium, tank: hull.fueltank,
+                    hold: Object.fromEntries(GOODS.map((g) => [g, Math.max(0, s[g] || 0)])),
+                });
+            }
+            return list;
+        },
+
         // Eigene Frachter: unbewaffnet, auf Wunsch auch andere Schiffe.
         freighters(armedToo, skipped) {
             const list = [];
@@ -1254,7 +1368,6 @@
         },
     };
 
-    const MISSION_TOW = 6;
     const MISSIONS_THAT_STEER = [5, 6, 7, 20]; // Landen, Schleppen, Abfangen, getarnt Abfangen
     const CONVERTER_HULLS = [104, 105]; // Raffinerie und Merlin wandeln ihre Fracht um
 
@@ -1446,9 +1559,11 @@
         });
     }
 
+    const nextStep = (state) => firstStep(state) || tugStep(state);
+
     function stepOf(shipId) {
         const state = current && current.tours && current.tours.states.find((s) => s.ship.id === shipId);
-        return state ? firstStep(state) : null;
+        return state ? nextStep(state) : null;
     }
 
     function applyTour(shipId) {
@@ -1469,13 +1584,14 @@
         } catch (e) {
             return fail("Nichts geändert, " + e.message + ".");
         }
+        record.card = shipId;
         undoable.push(record);
         noteLoadedClans(record, 1);
         saveAndReport(record, "Schiff " + shipId + " übernommen");
     }
 
     function undoTour(shipId) {
-        const record = undoable.filter((u) => u.ship.id === shipId).pop();
+        const record = undoable.filter((u) => u.card === shipId).pop();
         if (!record) return;
         try {
             const locked = game.lockedBecause();
@@ -1490,21 +1606,22 @@
         saveAndReport(record, "Schiff " + shipId + " zurückgesetzt");
     }
 
-    // Ausgelassene Schiffe, je Spiel gemerkt.
-    const skipKey = () => STORAGE_PREFIX + "skip:" + game.gameId();
-    function loadSkipped() {
+    // Listen von Schiffen, je Spiel gemerkt: "skip" = nicht verplanen,
+    // "tugs" = als Schlepper freigegeben.
+    const listKey = (list) => STORAGE_PREFIX + list + ":" + game.gameId();
+    function loadList(list) {
         try {
-            const ids = JSON.parse(localStorage.getItem(skipKey()));
+            const ids = JSON.parse(localStorage.getItem(listKey(list)));
             return new Set(Array.isArray(ids) ? ids.filter(Number.isInteger) : []);
         } catch (e) {
             return new Set();
         }
     }
-    function toggleSkipped(id) {
-        const skipped = loadSkipped();
-        if (!skipped.delete(id)) skipped.add(id);
+    function toggleInList(list, id) {
+        const ids = loadList(list);
+        if (!ids.delete(id)) ids.add(id);
         try {
-            localStorage.setItem(skipKey(), JSON.stringify([...skipped]));
+            localStorage.setItem(listKey(list), JSON.stringify([...ids]));
         } catch (e) {
             // Speicher voll oder gesperrt
         }
@@ -1579,7 +1696,12 @@
         for (const f of result.failed) console.warn("[" + PLUGIN_NAME + "] Planet " + f.planet.id, f.error);
         let tours = null;
         try {
-            tours = createTransport(travel, settings).plan(result.rows, game.freighters(settings.armedToo, loadSkipped()));
+            const released = loadList("tugs");
+            const tugs = game.tugs().map((tug) => ({ ...tug, released: released.has(tug.id) }));
+            const usable = tugs.filter((tug) => tug.released && !tug.busy);
+            // Freigegebene Schlepper fahren nicht nebenher als Frachter.
+            const ships = game.freighters(settings.armedToo, loadList("skip")).filter((ship) => !usable.some((tug) => tug.id === ship.id));
+            tours = { ...createTransport(travel, settings).plan(result.rows, ships, usable), tugs };
         } catch (e) {
             console.warn("[" + PLUGIN_NAME + "] Tourenplanung", e);
         }
@@ -1666,7 +1788,7 @@
         html += open ? "<div class='gp-step gp-need'>Im Raum sichtbar: " + (open === 1 ? "1 Zug" : open + " Züge") + "</div>"
             : "<div class='gp-step gp-surplus'>Jeden Zug an einem Planeten</div>";
         if (tour.mines) html += "<div class='gp-step gp-danger'>Führt durch ein fremdes Minenfeld</div>";
-        const button = index === 0 && firstStep(state) && !game.lockedBecause()
+        const button = index === 0 && nextStep(state) && !game.lockedBecause()
             ? "<button class='gp-apply' title='Führt nur den Schritt „Jetzt“ aus: umladen, tanken, Ziel und Warp setzen'>Übernehmen</button>" : "";
         return "<div class='gp-tour" + (index ? " gp-later" : "") + "'>" +
             (index ? "<div class='gp-step'><b>" + (index + 1) + ". Tour</b></div>" : "") + html + button + "</div>";
@@ -1678,9 +1800,20 @@
             "<span class='gp-name' title='Auf der Karte zeigen'>" + escapeHtml("Schiff " + s.id + " " + s.name) + "</span>" +
             (state.tours.length ? "<span class='gp-gain' title='Geschätzter Nutzen der ersten Tour je Flugzug, in MC'>" +
                 Math.round(state.tours[0].score) + "/Zug</span>" : "") +
-            (undoable.some((u) => u.ship.id === s.id) ? "<button class='gp-undo'>rückgängig</button>" : "") +
+            (undoable.some((u) => u.card === s.id) ? "<button class='gp-undo'>rückgängig</button>" : "") +
             "<button class='gp-skip'>" + (s.skip ? "einplanen" : "auslassen") + "</button></div>";
-        if (s.tug)
+        const { pairing } = state;
+        if (pairing) {
+            const name = "Schiff " + s.tug.id + " " + s.tug.name;
+            html += "<div class='gp-step gp-tow'><b>Vorschlag: ziehen lassen von</b> " + escapeHtml(name) + ", " + Math.round(s.speed) + " Lj je Zug</div>";
+            if (pairing.leg)
+                html += "<div class='gp-step'><b>Jetzt</b> " + escapeHtml("Schiff " + s.tug.id + ": " + (pairing.amount ? pairing.amount + " Neu tanken, " : "") +
+                    "Warp " + pairing.tug.warp + " nach " + placeName(pairing.to) + " (" + Math.round(pairing.leg.distance) + " Lj" +
+                    (pairing.leg.via.length ? ", Halt an " + pairing.leg.via.map((p) => p.id).join(", ") : "") + ")") +
+                    (pairing.leg.open ? ", <span class='gp-need'>im Raum sichtbar: " + pairing.leg.open + "</span>" : "") + "</div>";
+            if (pairing.arrival)
+                html += "<div class='gp-step'><b>Treffen</b> " + when(state.tours[0].begin) + (state.heading ? "" : ", der Frachter wartet") + "</div>";
+        } else if (s.tug)
             html += "<div class='gp-step'><b>Gezogen von</b> " + escapeHtml("Schiff " + s.tug.id + " " + s.tug.name) + ", " + Math.round(s.speed) + " Lj je Zug</div>";
         if (state.heading) {
             const goods = state.heading.goods;
@@ -1693,12 +1826,26 @@
         return html + "</div>";
     }
 
+    function tugsHtml(states) {
+        const { tugs } = current.tours;
+        if (!tugs.length) return "";
+        const line = (tug) => {
+            const job = states.find((s) => s.pairing && s.pairing.tug.id === tug.id);
+            const status = tug.busy || (!tug.released ? "nicht freigegeben" : job ? "vorgeschlagen für Schiff " + job.ship.id
+                : tug.route.length ? "unterwegs" : "frei, bringt gerade keiner Tour genug");
+            return "<div class='gp-planet' data-ship='" + Number(tug.id) + "'><div class='gp-head'><span class='gp-name' title='Auf der Karte zeigen'>" +
+                escapeHtml("Schiff " + tug.id + " " + tug.name) + "</span><button class='gp-release'>" + (tug.released ? "sperren" : "freigeben") +
+                "</button></div><div class='gp-step gp-empty'>" + escapeHtml(status) + "</div></div>";
+        };
+        return "<div class='gp-title'>Schlepper (" + tugs.length + ")</div>" + tugs.map(line).join("");
+    }
+
     function toursHtml() {
         if (!current.tours) return "<div class='gp-failed'>Die Tourenplanung ist fehlgeschlagen (siehe Browser-Konsole).</div>";
         const { states, uncovered } = current.tours;
         if (!states.length) return "<div class='gp-empty'>Keine Frachter. Bewaffnete Schiffe lassen sich in den Einstellungen dazunehmen.</div>";
-        const now = states.filter((s) => s.tours.length && s.tours[0].begin === 0);
-        const later = states.filter((s) => s.tours.length && s.tours[0].begin > 0);
+        const now = states.filter((s) => s.tours.length && (s.tours[0].begin === 0 || tugStep(s)));
+        const later = states.filter((s) => s.tours.length && !now.includes(s));
         const none = states.filter((s) => !s.tours.length);
         const byScore = (a, b) => b.tours[0].score - a.tours[0].score;
         const group = (title, list) => (list.length ? "<div class='gp-title'>" + title + " (" + list.length + ")</div>" + list.map(shipHtml).join("") : "");
@@ -1706,8 +1853,10 @@
         return (notice ? "<div class='gp-notice" + (notice.error ? " gp-danger" : "") + "'>" + escapeHtml(notice.text) + "</div>" : "") +
             (locked ? "<div class='gp-empty'>Übernehmen geht hier nicht: " + escapeHtml(locked) + ".</div>" : "") +
             "<div class='gp-total'><b>Bleibt offen</b> " + escapeHtml(amounts(uncovered)) + "</div>" +
+            (current.tours.tugs.length && !current.tours.tugs.some((t) => t.released)
+                ? "<div class='gp-empty'>Mögliche Schlepper: " + current.tours.tugs.length + ", noch keiner freigegeben (ganz unten).</div>" : "") +
             group("Diesen Zug losschicken", now.sort(byScore)) + group("Nach der Ankunft", later.sort((a, b) => a.tours[0].begin - b.tours[0].begin)) +
-            group("Ohne Tour", none);
+            group("Ohne Tour", none) + tugsHtml(states);
     }
 
     // Erste Tour kräftig, weitere blass; Leerflüge gestrichelt.
@@ -1737,7 +1886,16 @@
             ctx.closePath();
             ctx.fill();
         };
-        for (const state of current.tours.states)
+        for (const state of current.tours.states) {
+            if (state.pairing && state.pairing.leg) { // Anflug des Schleppers
+                ctx.globalAlpha = 0.95;
+                ctx.strokeStyle = ctx.fillStyle = "#ffcc66";
+                let from = state.pairing.tug;
+                for (const point of [...state.pairing.leg.via, state.pairing.to]) {
+                    line(from, point, true);
+                    from = point;
+                }
+            }
             state.tours.forEach((tour, i) => {
                 ctx.globalAlpha = i ? 0.35 : 0.95;
                 ctx.strokeStyle = ctx.fillStyle = tour.mines ? "#ff7b7b" : "#7fdc8f";
@@ -1754,6 +1912,7 @@
                     from = stop.place;
                 }
             });
+        }
         ctx.restore();
     }
 
@@ -1849,6 +2008,7 @@
 #gp-panel .gp-empty { color: #aab; }
 #gp-panel .gp-active { border-color: #7fd4ff; color: #7fd4ff; }
 #gp-panel .gp-tour { margin-top: 3px; }
+#gp-panel .gp-tow { color: #ffcc66; }
 #gp-panel .gp-apply { margin-top: 3px; border-color: #7fdc8f; color: #7fdc8f; }
 #gp-panel .gp-notice { border: 1px solid #7fdc8f; border-radius: 3px; padding: 6px; margin-bottom: 8px; }
 #gp-panel .gp-notice.gp-danger { border-color: #ff7b7b; }
@@ -1941,7 +2101,10 @@
             const shipId = Number(item.getAttribute("data-ship"));
             if (shipId) {
                 if (e.target.classList.contains("gp-skip")) {
-                    toggleSkipped(shipId);
+                    toggleInList("skip", shipId);
+                    renderResults();
+                } else if (e.target.classList.contains("gp-release")) {
+                    toggleInList("tugs", shipId);
                     renderResults();
                 } else if (e.target.classList.contains("gp-apply")) {
                     applyTour(shipId);
