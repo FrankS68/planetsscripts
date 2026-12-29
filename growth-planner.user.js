@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Planets.nu - Growth Planner
 // @namespace    planetsscripts
-// @version      0.2.0
-// @description  Zeigt pro Planet, was das Wachstum bremst, was fehlt, was übrig ist, und schlägt Steuern, Fabriken, Minen und Frachtertouren vor. Ändert nichts am Zug.
+// @version      0.3.0
+// @description  Zeigt pro Planet, was das Wachstum bremst, was fehlt, was übrig ist, und schlägt Steuern, Fabriken, Minen und Frachtertouren vor. Ändert Spieldaten nur beim Klick auf „Übernehmen“.
 // @license      Apache-2.0
 // @homepageURL  https://github.com/FrankS68/planetsscripts
 // @downloadURL  https://raw.githubusercontent.com/FrankS68/planetsscripts/main/growth-planner.user.js
@@ -17,7 +17,8 @@
 
 /*
  * Bedarfsliste je Planet und Tourenplan für die Frachter. Das Skript liest
- * nur. Es ändert, speichert und sendet keine Spieldaten.
+ * nur. Einzige Ausnahme: "Übernehmen" und "Rückgängig" an einer Tour (siehe
+ * "Übernehmen") ändern Fracht, Treibstoff, Ziel und Warp und speichern.
  *
  * Aufbau (Spiel-Adapter, gemeinsame Knopfleiste, Panel) nach dem
  * "planets.nu Turn Checker" 0.7.0 von derblondehans, Apache License 2.0:
@@ -860,9 +861,99 @@
         return { plan };
     }
 
+    // Der Teil der ersten Tour, der in diesem Zug zu tun ist: umladen am
+    // jetzigen Planeten und losfliegen. null, wenn nichts zu tun ist.
+    // moves: positiv = vom Planeten aufs Schiff.
+    function firstStep(state) {
+        const tour = state.tours[0];
+        if (!tour || state.heading || tour.begin !== 0) return null;
+        const place = tour.from.place;
+        const moves = { neutronium: 0 };
+        for (const g of GOODS) moves[g] = 0;
+        for (const f of tour.refuel.list) if (f.place === place) moves.neutronium += f.amount;
+        let target = null;
+        if (tour.pickup && tour.approach.distance > 0) target = tour.pickup;
+        else {
+            if (tour.pickup) for (const g of GOODS) moves[g] += tour.loaded[g] - (tour.unloaded ? tour.unloaded[g] : 0);
+            for (const stop of tour.stops) {
+                if (stop.leg.distance > 0) {
+                    target = stop.place;
+                    break;
+                }
+                for (const g of GOODS) moves[g] -= stop.goods[g];
+            }
+        }
+        return {
+            ship: state.ship.id, planet: place ? place.id : 0, moves, warp: state.ship.warp,
+            target: target && { id: target.id, x: target.x, y: target.y },
+        };
+    }
+
+    // Führt einen Schritt an den Spielobjekten aus: erst alles prüfen, dann
+    // ändern. Wirft bei jedem Problem einen Fehler, ohne etwas zu ändern.
+    // limits: { room, tank } des Schiffs.
+    const LOADS = [...GOODS, "neutronium"];
+    const courseOf = (ship) => ({ x: ship.targetx, y: ship.targety, warp: ship.warp, waypoints: ship.waypoints });
+    const sameCourse = (a, b) => a.x === b.x && a.y === b.y && a.warp === b.warp && (a.waypoints || []).length === (b.waypoints || []).length;
+
+    function applyStep(ship, planet, step, limits) {
+        const moving = LOADS.filter((g) => step.moves[g] !== 0);
+        if (moving.length && (!planet || planet.x !== ship.x || planet.y !== ship.y || planet.ownerid !== ship.ownerid))
+            throw new Error("Schiff steht nicht an einem eigenen Planeten");
+        for (const g of moving) {
+            const n = step.moves[g];
+            if (!Number.isInteger(n)) throw new Error("ungültige Menge");
+            if (n > 0 && planet[g] < n) throw new Error("auf dem Planeten ist zu wenig " + LOAD_NAMES[g]);
+            if (n < 0 && ship[g] < -n) throw new Error("an Bord ist zu wenig " + LOAD_NAMES[g]);
+        }
+        if (CARGO.reduce((sum, g) => sum + step.moves[g], 0) > limits.room) throw new Error("der Laderaum reicht nicht");
+        if (step.moves.neutronium > 0 && ship.neutronium + step.moves.neutronium > limits.tank) throw new Error("der Tank reicht nicht");
+        if (step.moves.megacredits > 0 && ship.megacredits + step.moves.megacredits > MAX_SHIP_MC) throw new Error("mehr als " + MAX_SHIP_MC + " MC passen nicht an Bord");
+
+        const before = courseOf(ship);
+        for (const g of moving) {
+            planet[g] -= step.moves[g];
+            ship[g] += step.moves[g];
+        }
+        if (step.target) {
+            ship.targetx = step.target.x;
+            ship.targety = step.target.y;
+            ship.waypoints = [];
+            ship.warp = step.warp;
+        }
+        ship.changed = 1;
+        if (moving.length) planet.changed = 1;
+        return { ship, planet: moving.length ? planet : null, moves: { ...step.moves }, before, after: courseOf(ship), hold: LOADS.map((g) => ship[g]) };
+    }
+
+    // Nimmt applyStep zurück. Nur, solange am Schiff nichts weiter geändert wurde.
+    function undoStep(record) {
+        const { ship, planet, moves } = record;
+        if (!sameCourse(courseOf(ship), record.after) || LOADS.some((g, i) => ship[g] !== record.hold[i]))
+            throw new Error("das Schiff wurde inzwischen geändert");
+        for (const g of LOADS)
+            if (planet && moves[g] < 0 && planet[g] < -moves[g]) throw new Error("auf dem Planeten ist zu wenig " + LOAD_NAMES[g]);
+        for (const g of LOADS) {
+            if (!planet || !moves[g]) continue;
+            planet[g] += moves[g];
+            ship[g] -= moves[g];
+        }
+        ship.targetx = record.before.x;
+        ship.targety = record.before.y;
+        ship.warp = record.before.warp;
+        ship.waypoints = record.before.waypoints;
+        ship.changed = 1;
+        if (planet) planet.changed = 1;
+    }
+
+    const LOAD_NAMES = {
+        clans: "Clans", supplies: "Supplies", duranium: "Duranium", tritanium: "Tritanium", molybdenum: "Molybdän",
+        megacredits: "Megacredits", neutronium: "Neutronium",
+    };
+
     // Für Tests in Node; im Browser gibt es kein "module".
     if (typeof module !== "undefined" && module.exports) {
-        module.exports = { createPlanner, createTransport, DEFAULT_SETTINGS, GOALS };
+        module.exports = { createPlanner, createTransport, firstStep, applyStep, undoStep, DEFAULT_SETTINGS, GOALS };
         return;
     }
 
@@ -950,6 +1041,77 @@
             vgap.registerPlugin(hooks, name);
         },
 
+        turn() {
+            return (vgap.settings && vgap.settings.turn) || 0;
+        },
+
+        // ---------- Übernehmen ----------
+
+        // Warum gerade nichts geändert werden darf, sonst null.
+        lockedBecause() {
+            if (vgap.inHistory || vgap.inFuture) return "Es ist nicht der aktuelle Zug offen";
+            if (vgap.readOnly || vgap.isAdminView || vgap.isMentorView || vgap.editmode) return "Das Spiel ist nur zum Ansehen offen";
+            if (!isFn(vgap.isGameFinished) || !isFn(vgap.save) || !isFn(vgap.loadWaypoints) || !isFn(vgap.planetAt) || !isFn(vgap.isTowTarget))
+                return "Der Planets.nu-Client hat sich geändert";
+            if (vgap.isGameFinished()) return "Das Spiel ist beendet";
+            if (vgap.settings.isacademy) return "In Academy-Spielen gelten andere Regeln";
+            return null;
+        },
+
+        // Führt den Schritt aus und gibt den Eintrag fürs Rückgängigmachen zurück.
+        apply(step) {
+            const ship = vgap.myships.find((s) => s.id === step.ship);
+            if (!ship) throw new Error("Schiff nicht gefunden");
+            if (vgap.transferScreenOpen) throw new Error("erst das Fenster zum Umladen schließen");
+            if (MISSIONS_THAT_STEER.includes(ship.mission)) throw new Error("der Auftrag des Schiffs bestimmt seinen Kurs, erst den Auftrag ändern");
+            if (vgap.isTowTarget(ship.id)) throw new Error("das Schiff wird geschleppt");
+            if (ship.automation && ship.automation.goal && ship.automation.goal.goal > 0) throw new Error("der Autopilot des Schiffs ist an");
+            if (step.target) {
+                const end = {};
+                vgap.getSphereDistance(ship.x, ship.y, step.target.x, step.target.y, end);
+                if (end.x !== step.target.x || end.y !== step.target.y) throw new Error("der Weg geht über den Kartenrand, bitte selbst setzen");
+            }
+            const planet = step.planet ? vgap.myplanets.find((p) => p.id === step.planet) : null;
+            const record = applyStep(ship, planet, step, { room: vgap.sh.freeCargo(ship), tank: vgap.getHull(ship.hullid).fueltank });
+            game.refreshScreens(record);
+            return record;
+        },
+        undo(record) {
+            if (vgap.transferScreenOpen) throw new Error("erst das Fenster zum Umladen schließen");
+            undoStep(record);
+            game.refreshScreens(record);
+        },
+        refreshScreens({ ship, planet }) {
+            try {
+                vgap.loadWaypoints();
+                if (vgap.shipScreenOpen && vgap.shipScreen.ship === ship) vgap.shipScreen.refresh();
+                if (planet && vgap.planetScreenOpen && vgap.planetScreen.planet === planet) vgap.planetScreen.refresh();
+            } catch (e) {
+                console.warn("[" + PLUGIN_NAME + "] Anzeige nicht aufgefrischt", e);
+            }
+        },
+
+        // Speichert wie der Client. done(null) bei Erfolg, sonst done(Grund).
+        save({ ship, planet }, done) {
+            const attempt = (again) => {
+                let result;
+                try {
+                    result = send(again);
+                } catch (e) {
+                    return done("Fehler im Client: " + e.message);
+                }
+                if (!result || result.wontSave) done("der Client speichert gerade nicht");
+                else if (result.ok) done(null);
+            };
+            const send = (again) =>
+                vgap.save(() => {
+                    // Lief schon ein Speichern, war diese Änderung noch nicht dabei.
+                    if (again && (ship.changed === 1 || (planet && planet.changed === 1))) attempt(false);
+                    else done(null);
+                }, (error) => done(String(error)));
+            attempt(true);
+        },
+
         // Eigene Frachter: unbewaffnet, auf Wunsch auch andere Schiffe.
         freighters(armedToo, skipped) {
             const list = [];
@@ -974,6 +1136,7 @@
     };
 
     const MISSION_TOW = 6;
+    const MISSIONS_THAT_STEER = [5, 6, 7, 20]; // Landen, Schleppen, Abfangen, getarnt Abfangen
     const CONVERTER_HULLS = [104, 105]; // Raffinerie und Merlin wandeln ihre Fracht um
 
     // Höchster Warp, den der Antrieb noch sparsam fliegt (Verbrauchswert nahe
@@ -1080,6 +1243,105 @@
     let current = null; // letzte Rechnung: { result, tours }
     const opened = new Set(); // aufgeklappte Planeten
 
+    // ---------- Übernehmen ----------
+
+    let undoable = []; // Einträge von game.apply, nur für diesen Zug
+    let notice = null; // { text, error, record }: letzte Übernahme
+
+    // Der Überschuss an Clans ist das, was in einem Zug nachwächst. Nach dem
+    // Einladen käme er in der nächsten Rechnung gleich noch einmal heraus,
+    // deshalb wird je Zug gemerkt, was schon weg ist.
+    const loadedKey = () => STORAGE_PREFIX + "loaded:" + game.gameId();
+    function loadedClans() {
+        try {
+            const stored = JSON.parse(localStorage.getItem(loadedKey()));
+            return stored && stored.turn === game.turn() && stored.clans ? stored.clans : {};
+        } catch (e) {
+            return {};
+        }
+    }
+    function noteLoadedClans(record, sign) {
+        const n = record.planet ? Math.max(0, record.moves.clans) : 0;
+        if (!n) return;
+        const clans = loadedClans();
+        clans[record.planet.id] = Math.max(0, (clans[record.planet.id] || 0) + sign * n);
+        try {
+            localStorage.setItem(loadedKey(), JSON.stringify({ turn: game.turn(), clans }));
+        } catch (e) {
+            // Speicher voll oder gesperrt
+        }
+    }
+    function deductLoadedClans(planner, result) {
+        const clans = loadedClans();
+        for (const row of result.rows) {
+            const taken = Number(clans[row.planet.id]) || 0;
+            if (!(taken > 0)) continue;
+            const before = planner.analyse({ ...row.planet, clans: row.planet.clans + taken }).surplus.clans;
+            const left = Math.min(row.surplus.clans, Math.max(0, before - taken));
+            result.totals.surplus.clans = Math.max(0, (result.totals.surplus.clans || 0) - row.surplus.clans + left);
+            row.surplus.clans = left;
+        }
+    }
+
+    function saveAndReport(record, what) {
+        const mine = { text: what + ", wird gespeichert …", error: false, record };
+        notice = mine;
+        renderResults();
+        game.save(record, (error) => {
+            if (notice !== mine) {
+                if (error) console.warn("[" + PLUGIN_NAME + "] nicht gespeichert: " + error);
+                return;
+            }
+            mine.error = !!error;
+            mine.text = error ? what + ", aber NICHT gespeichert (" + error + "). Die Änderung steht nur in diesem Browser." : what + " und gespeichert.";
+            if (panel.style.display === "block" && current) renderView();
+        });
+    }
+
+    function stepOf(shipId) {
+        const state = current && current.tours && current.tours.states.find((s) => s.ship.id === shipId);
+        return state ? firstStep(state) : null;
+    }
+
+    function applyTour(shipId) {
+        const shown = JSON.stringify(stepOf(shipId));
+        const locked = game.lockedBecause();
+        const fail = (text) => {
+            notice = { text: "Schiff " + shipId + ": " + text, error: true };
+            renderView();
+        };
+        if (locked) return fail(locked + ". Nichts geändert.");
+        // Neu rechnen: Übernommen wird nur, was auch angezeigt war.
+        if (calculate() !== null) return void renderResults();
+        const step = stepOf(shipId);
+        if (!step || JSON.stringify(step) !== shown) return fail("Der Stand hat sich geändert, der Vorschlag ist neu gerechnet. Bitte noch einmal ansehen.");
+        let record;
+        try {
+            record = game.apply(step);
+        } catch (e) {
+            return fail("Nichts geändert, " + e.message + ".");
+        }
+        undoable.push(record);
+        noteLoadedClans(record, 1);
+        saveAndReport(record, "Schiff " + shipId + " übernommen");
+    }
+
+    function undoTour(shipId) {
+        const record = undoable.filter((u) => u.ship.id === shipId).pop();
+        if (!record) return;
+        try {
+            const locked = game.lockedBecause();
+            if (locked) throw new Error(locked);
+            game.undo(record);
+        } catch (e) {
+            notice = { text: "Schiff " + shipId + ": Nicht rückgängig gemacht, " + e.message + ".", error: true };
+            return void renderView();
+        }
+        undoable.splice(undoable.indexOf(record), 1);
+        noteLoadedClans(record, -1);
+        saveAndReport(record, "Schiff " + shipId + " zurückgesetzt");
+    }
+
     // Ausgelassene Schiffe, je Spiel gemerkt.
     const skipKey = () => STORAGE_PREFIX + "skip:" + game.gameId();
     function loadSkipped() {
@@ -1163,7 +1425,9 @@
         if (!game.ready()) return "Erst ein Spiel öffnen.";
         if (game.inHistory()) return "Ein vergangener Zug ist offen. Die Planung gilt nur für den aktuellen Zug.";
         if (game.isHorwasp()) return "Die Horwasp wirtschaften anders (keine Steuern, Fabriken und Minen). Dafür rechnet das Skript nicht.";
-        const result = createPlanner(formulas, settings).analyseAll(game.planets());
+        const planner = createPlanner(formulas, settings);
+        const result = planner.analyseAll(game.planets());
+        deductLoadedClans(planner, result);
         for (const f of result.failed) console.warn("[" + PLUGIN_NAME + "] Planet " + f.planet.id, f.error);
         let tours = null;
         try {
@@ -1250,8 +1514,10 @@
         const last = tour.stops[tour.stops.length - 1];
         if (has(last.left)) html += "<div class='gp-step'><b>An Bord bleibt</b> " + escapeHtml(amounts(last.left)) + "</div>";
         if (tour.mines) html += "<div class='gp-step gp-danger'>Führt durch ein fremdes Minenfeld</div>";
+        const button = index === 0 && firstStep(state) && !game.lockedBecause()
+            ? "<button class='gp-apply' title='Führt nur den Schritt „Jetzt“ aus: umladen, tanken, Ziel und Warp setzen'>Übernehmen</button>" : "";
         return "<div class='gp-tour" + (index ? " gp-later" : "") + "'>" +
-            (index ? "<div class='gp-step'><b>" + (index + 1) + ". Tour</b></div>" : "") + html + "</div>";
+            (index ? "<div class='gp-step'><b>" + (index + 1) + ". Tour</b></div>" : "") + html + button + "</div>";
     }
 
     function shipHtml(state) {
@@ -1260,6 +1526,7 @@
             "<span class='gp-name' title='Auf der Karte zeigen'>" + escapeHtml("Schiff " + s.id + " " + s.name) + "</span>" +
             (state.tours.length ? "<span class='gp-gain' title='Geschätzter Nutzen der ersten Tour je Flugzug, in MC'>" +
                 Math.round(state.tours[0].score) + "/Zug</span>" : "") +
+            (undoable.some((u) => u.ship.id === s.id) ? "<button class='gp-undo'>rückgängig</button>" : "") +
             "<button class='gp-skip'>" + (s.skip ? "einplanen" : "auslassen") + "</button></div>";
         if (state.heading) {
             const goods = state.heading.goods;
@@ -1281,7 +1548,10 @@
         const none = states.filter((s) => !s.tours.length);
         const byScore = (a, b) => b.tours[0].score - a.tours[0].score;
         const group = (title, list) => (list.length ? "<div class='gp-title'>" + title + " (" + list.length + ")</div>" + list.map(shipHtml).join("") : "");
-        return "<div class='gp-total'><b>Bleibt offen</b> " + escapeHtml(amounts(uncovered)) + "</div>" +
+        const locked = game.lockedBecause();
+        return (notice ? "<div class='gp-notice" + (notice.error ? " gp-danger" : "") + "'>" + escapeHtml(notice.text) + "</div>" : "") +
+            (locked ? "<div class='gp-empty'>Übernehmen geht hier nicht: " + escapeHtml(locked) + ".</div>" : "") +
+            "<div class='gp-total'><b>Bleibt offen</b> " + escapeHtml(amounts(uncovered)) + "</div>" +
             group("Diesen Zug losschicken", now.sort(byScore)) + group("Nach der Ankunft", later.sort((a, b) => a.tours[0].begin - b.tours[0].begin)) +
             group("Ohne Tour", none);
     }
@@ -1417,6 +1687,9 @@
 #gp-panel .gp-empty { color: #aab; }
 #gp-panel .gp-active { border-color: #7fd4ff; color: #7fd4ff; }
 #gp-panel .gp-tour { margin-top: 3px; }
+#gp-panel .gp-apply { margin-top: 3px; border-color: #7fdc8f; color: #7fdc8f; }
+#gp-panel .gp-notice { border: 1px solid #7fdc8f; border-radius: 3px; padding: 6px; margin-bottom: 8px; }
+#gp-panel .gp-notice.gp-danger { border-color: #ff7b7b; }
 #gp-panel .gp-later { opacity: 0.65; }
 #gp-settings { display: none; border: 1px solid #445; border-radius: 3px; padding: 6px; margin-bottom: 8px; }
 #gp-settings label { display: flex; justify-content: space-between; margin-bottom: 4px; }
@@ -1475,7 +1748,10 @@
         });
         panel.addEventListener("click", (e) => {
             const id = e.target.id;
-            if (id === "gp-refresh") return void renderResults();
+            if (id === "gp-refresh") {
+                notice = null;
+                return void renderResults();
+            }
             if (id === "gp-close") return void close();
             if (id === "gp-settings-toggle") {
                 const box = panel.querySelector("#gp-settings");
@@ -1500,6 +1776,10 @@
                 if (e.target.classList.contains("gp-skip")) {
                     toggleSkipped(shipId);
                     renderResults();
+                } else if (e.target.classList.contains("gp-apply")) {
+                    applyTour(shipId);
+                } else if (e.target.classList.contains("gp-undo")) {
+                    undoTour(shipId);
                 } else if (e.target.classList.contains("gp-name")) {
                     try {
                         game.selectShip(shipId);
@@ -1549,6 +1829,8 @@
         const newTurn = () => {
             opened.clear();
             current = null; // die alten Touren gelten nicht mehr
+            undoable = [];
+            notice = null;
             show();
             if (panel.style.display === "block") renderResults();
         };

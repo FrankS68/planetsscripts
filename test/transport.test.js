@@ -1,7 +1,7 @@
 // Prüft die Tourenplanung ohne Browser. Flug und Verbrauch sind vereinfacht.
 const test = require("node:test");
 const assert = require("node:assert");
-const { createTransport, DEFAULT_SETTINGS } = require("../growth-planner.user.js");
+const { createTransport, firstStep, DEFAULT_SETTINGS } = require("../growth-planner.user.js");
 
 const GOODS = ["clans", "supplies", "duranium", "tritanium", "molybdenum", "megacredits"];
 const CARGO = GOODS.slice(0, 5);
@@ -103,6 +103,15 @@ test("überzählige Clans an Bord werden ausgeladen, wenn der Platz gebraucht wi
     const tour = states[0].tours[0];
     assert.equal(tour.unloaded.clans, 200);
     assert.equal(tour.stops[0].goods.duranium, 190);
+});
+
+test("nach der Ankunft wird das Abladen vorgeschlagen", () => {
+    const rows = [place(1, 0, 0, { surplus: { clans: 500 } }), place(2, 80, 0, { need: { clans: 90 }, gain: 100 })];
+    const out = firstStep(plan(rows, [ship(1, 0, 0)]).states[0]);
+    assert.deepEqual([out.moves.clans, out.target.id], [90, 2]);
+    const arrived = plan(rows, [ship(1, 80, 0, { hold: { ...none(), clans: 90 }, room: 110 })]).states[0];
+    const step = firstStep(arrived);
+    assert.deepEqual([step.planet, step.moves.clans], [2, -90]);
 });
 
 test("Zufallspläne halten Laderaum, Tank und Bestände ein", () => {

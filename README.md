@@ -16,7 +16,8 @@ Userscripts / Plugins für [Planets.nu](https://planets.nu).
 `growth-planner.user.js` fügt unten links auf der Karte den Knopf **Wachstum** hinzu. Er zeigt für
 jeden eigenen Planeten, was das Wachstum bremst, was fehlt und was übrig ist, und schlägt Steuersätze,
 Fabriken und Minen vor. Die Ansicht **Touren** verteilt den Überschuss mit den vorhandenen Frachtern.
-Das Skript **liest nur**: Es ändert, speichert und sendet nichts im Spiel.
+Das Skript
+**liest nur**. Einzige Ausnahme ist der Knopf **Übernehmen** an einer Tour (und **rückgängig**).
 
 **[Installieren](https://raw.githubusercontent.com/FrankS68/planetsscripts/main/growth-planner.user.js)**: Mit Tampermonkey im Browser öffnet der Link die
 Installationsseite. Neue Versionen holt Tampermonkey danach selbst. Beides klappt nur, solange dieses Repository
@@ -53,6 +54,18 @@ Installationsseite. Neue Versionen holt Tampermonkey danach selbst. Beides klapp
   (bei schweren Schiffen) Trümmerfelder sind gesperrt, bekannte fremde Minenfelder zählen halb und werden gemeldet.
 - **Karte:** Linien in der Ansicht „Touren“, gestrichelt = Anflug zum Ladeplatz, blass = spätere Tour, rot =
   Minenfeld.
+
+### Übernehmen
+
+- Führt genau die Zeile **Jetzt** aus: umladen, tanken, Ziel und Warp setzen, dann speichern wie der Client selbst.
+  Vorhandene Wegpunkte des Schiffs werden dabei ersetzt. Steuern, Fabriken und Minen setzt es nicht.
+- Eine Tour über mehrere Züge braucht je Zug einen Klick: Nach der Ankunft schlägt das Skript das Abladen und die
+  nächste Etappe vor, neu gerechnet mit dem aktuellen Stand.
+- Vor dem Ändern wird neu gerechnet. Weicht der Vorschlag vom angezeigten ab oder fehlen Ladung, Platz oder
+  Treibstoff, bleibt alles, wie es ist.
+- Gesperrt bei: vergangenem Zug, beendetem oder nur zum Ansehen geöffnetem Spiel, Academy, offenem Umladefenster,
+  Autopilot, geschlepptem Schiff, Weg über den Kartenrand und den Aufträgen Landen, Schleppen und Abfangen.
+- **rückgängig** geht bis zum Neuladen des Zugs, solange am Schiff nichts weiter geändert wurde.
 
 **Grenzen:** Der Treibstoff geht in die Machbarkeit ein, nicht in den Nutzen. Neue Planeten zu besiedeln plant das
 Skript nicht: Clans, die dafür an Bord sind, verteilt es an eigene Planeten (solche Schiffe auslassen). Feindliche
