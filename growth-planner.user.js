@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Planets.nu - Growth Planner
 // @namespace    planetsscripts
-// @version      0.4.0
+// @version      0.5.0
 // @description  Zeigt pro Planet, was das Wachstum bremst, was fehlt, was übrig ist, und schlägt Steuern, Fabriken, Minen und Frachtertouren vor. Ändert Spieldaten nur beim Klick auf „Übernehmen“.
 // @license      Apache-2.0
 // @homepageURL  https://github.com/FrankS68/planetsscripts
@@ -67,6 +67,7 @@
         minLoad: 20, // kleinere Mengen werden nicht als Bedarf oder Überschuss gezeigt
         baseReserve: 2000, // MC, die ein Planet mit Sternenbasis behält
         planTurns: 10, // so weit voraus beginnen neue Touren
+        safety: "balanced", // siehe ROUTES
         armedToo: false,
         drawLines: true,
     };
@@ -469,7 +470,92 @@
     const BASE_MC_VALUE = 0.3;
     const NEXT_BASE_VALUE = 3000; // alles Fehlende für die nächste Basis (nur Ziel "Mineralien")
 
+    // Sicherheit gegen Tempo: Im freien Raum ist ein Schiff auf Scannern zu
+    // sehen, an einem Planeten nicht. "visible" ist, wie viele Flugzüge ein
+    // Zugende im freien Raum wert ist.
+    const ROUTES = {
+        fast: { label: "Schnell: kürzester Weg", visible: 0 },
+        balanced: { label: "Ausgewogen: Umweg, wenn er sich lohnt", visible: 1 },
+        safe: { label: "Sicher: nur von Planet zu Planet", visible: Infinity },
+    };
+    const MAX_OPEN_TURNS = 2; // so viele Züge darf eine Etappe zwischen zwei Zwischenhalten dauern
+    const MINES_DETOUR = 3; // so viele Züge Umweg ist es wert, ein Minenfeld zu meiden
+
+    // Kürzester Weg über Zwischenhalte an Planeten. Eine Etappe kostet ihre
+    // Züge, dazu für jedes Zugende im Raum "visible". Je Startpunkt wird
+    // einmal zu allen Planeten gerechnet (Dijkstra).
+    function createRouter(api, visible, stopovers) {
+        const strict = visible === Infinity;
+        const spots = [...stopovers].sort((a, b) => a.x - b.x);
+        const known = new Map();
+
+        function hop(ship, a, b) {
+            const distance = api.distance(a, b);
+            const turns = Math.max(1, Math.ceil(Math.max(0, distance - api.wellRadius(b)) / ship.speed));
+            return { distance, turns };
+        }
+        const price = ({ distance, turns }, danger) => turns + (strict ? 0 : visible * (turns - 1)) + (danger === "mines" ? MINES_DETOUR : 0) + distance / 1000;
+
+        function search(ship, from) {
+            const nodes = spots.map((spot) => ({ spot, cost: Infinity, prev: null, hop: null, danger: null, done: false }));
+            const atPlanet = spots.some((p) => p.x === from.x && p.y === from.y);
+            const relax = (origin, prev) => {
+                // Im sicheren Modus nur Etappen von einem Zug. Wer schon im Raum
+                // steht, darf für den ersten Planeten länger brauchen.
+                const span = strict && (prev || atPlanet) ? 1 : MAX_OPEN_TURNS;
+                for (const node of nodes) {
+                    if (node.done || (node.spot.x === origin.x && node.spot.y === origin.y)) continue;
+                    if (Math.abs(node.spot.y - origin.y) > span * ship.speed + 3 && !api.sphere) continue;
+                    if (Math.abs(node.spot.x - origin.x) > span * ship.speed + 3 && !api.sphere) continue;
+                    const step = hop(ship, origin, node.spot);
+                    if (step.turns > span) continue;
+                    const base = prev ? prev.cost : 0;
+                    if (base + price(step, null) >= node.cost) continue;
+                    const danger = api.danger(ship, origin, node.spot);
+                    if (danger === "deadly") continue;
+                    const cost = base + price(step, danger);
+                    if (cost < node.cost) Object.assign(node, { cost, prev, hop: step, danger });
+                }
+            };
+            relax(from, null);
+            for (;;) {
+                let next = null;
+                for (const node of nodes) if (!node.done && node.cost < Infinity && (!next || node.cost < next.cost)) next = node;
+                if (!next) break;
+                next.done = true;
+                relax(next.spot, next);
+            }
+            return new Map(nodes.map((node) => [node.spot.id, node]));
+        }
+
+        // { distance, turns, open, danger, via, cost }: open = Zugenden im Raum,
+        // via = Zwischenhalte. danger "deadly" heißt: kein erlaubter Weg.
+        return function route(ship, from, to) {
+            if (from.x === to.x && from.y === to.y) return { distance: 0, turns: 0, open: 0, danger: null, via: [], cost: 0 };
+            const step = hop(ship, from, to);
+            const danger = api.danger(ship, from, to);
+            const direct = { ...step, open: step.turns - 1, danger, via: [], cost: price(step, danger) };
+            if (danger !== "deadly" && danger !== "mines" && (step.turns === 1 || visible === 0)) return direct;
+
+            const kind = ship.hull + ship.speed + (ship.tug ? "+" + ship.tug.hull : "") + ">" + from.x + "," + from.y;
+            if (!known.has(kind)) known.set(kind, search(ship, from));
+            const end = known.get(kind).get(to.id);
+            const allowed = danger !== "deadly" && !(strict && step.turns > 1);
+            if (!end || end.cost === Infinity || (allowed && direct.cost <= end.cost)) return allowed ? direct : { ...direct, danger: "deadly" };
+            const total = { distance: 0, turns: 0, open: 0, danger: null, via: [], cost: end.cost };
+            for (let node = end; node; node = node.prev) {
+                total.distance += node.hop.distance;
+                total.turns += node.hop.turns;
+                total.open += node.hop.turns - 1;
+                if (node.danger) total.danger = node.danger;
+                if (node !== end) total.via.unshift(node.spot);
+            }
+            return total;
+        };
+    }
+
     function createTransport(api, settings) {
+        const visible = (ROUTES[settings.safety] || ROUTES.balanced).visible;
         const mineralValue = settings.goal === "minerals" ? 2 * BASE_MINERAL_VALUE : BASE_MINERAL_VALUE;
         const empty = () => ({ clans: 0, supplies: 0, duranium: 0, tritanium: 0, molybdenum: 0, megacredits: 0 });
         const cargoOf = (goods) => goods.clans + goods.supplies + goods.duranium + goods.tritanium + goods.molybdenum;
@@ -487,6 +573,10 @@
                     fuel: Math.max(0, row.planet.neutronium || 0),
                 });
             const all = [...places.values()];
+            const others = api.stopovers ? api.stopovers().filter((p) => !places.has(p.id)) : [];
+            const route = createRouter(api, visible, [...all, ...others]);
+            // Züge einer Etappe in der Bewertung: Zugenden im Raum zählen extra.
+            const effort = (l) => l.turns + (visible === Infinity ? 0 : visible * l.open);
             const incoming = []; // { planet, ship, turn, goods, planned }
 
             // ---------- Angebot, Bedarf, Nutzen ----------
@@ -543,22 +633,12 @@
 
             const legs = new Map();
             function leg(ship, from, to) {
-                // Die Gefahr hängt vom Rumpf ab, die Flugzeit vom Tempo.
                 const kind = ship.hull + ship.speed + (ship.tug ? "+" + ship.tug.hull : "");
                 let known = legs.get(kind);
                 if (!known) legs.set(kind, (known = new Map()));
                 const key = ((from.x * 1e4 + from.y) * 1e4 + to.x) * 1e4 + to.y;
                 let found = known.get(key);
-                if (!found) {
-                    const distance = api.distance(from, to);
-                    const far = Math.max(0, distance - api.wellRadius(to));
-                    found = {
-                        distance,
-                        turns: distance === 0 ? 0 : Math.max(1, Math.ceil(far / ship.speed)),
-                        danger: distance === 0 ? null : api.danger(ship, from, to),
-                    };
-                    known.set(key, found);
-                }
+                if (!found) known.set(key, (found = route(ship, from, to)));
                 return found;
             }
 
@@ -675,15 +755,18 @@
             // Ladeplatz ausgeladen.
             function bestTour(state, pickup, unloaded, takers) {
                 const ship = state.ship;
-                const approach = pickup ? leg(ship, state, pickup) : { turns: 0, distance: 0, danger: null };
-                if (approach.danger === "deadly") return null;
+                const approach = pickup ? leg(ship, state, pickup) : { turns: 0, distance: 0, open: 0, danger: null, via: [] };
+                if (approach.danger === "deadly") {
+                    state.noWay = true;
+                    return null;
+                }
                 const start = state.turn + approach.turns;
                 if (start > settings.planTurns) return null;
                 const aboardAtStart = { ...state.hold };
                 if (unloaded) for (const g of GOODS) aboardAtStart[g] -= unloaded[g];
                 let tour = {
                     pickup, start, approach, unloaded, hold: { ...aboardAtStart }, loaded: empty(),
-                    room: state.room + (unloaded ? cargoOf(unloaded) : 0), stops: [], value: 0, turns: approach.turns, mines: approach.danger === "mines", refuel: null, score: 0,
+                    room: state.room + (unloaded ? cargoOf(unloaded) : 0), stops: [], value: 0, turns: approach.turns, effort: effort(approach), mines: approach.danger === "mines", refuel: null, score: 0,
                 };
                 const refused = new Set();
                 while (tour.stops.length < MAX_STOPS) {
@@ -695,15 +778,19 @@
                         if (!load) continue;
                         const { goods, fresh } = load;
                         const hop = leg(ship, from, place);
-                        if (hop.danger === "deadly") continue;
+                        if (hop.danger === "deadly") {
+                            state.noWay = true;
+                            continue;
+                        }
                         const turn = state.turn + tour.turns + hop.turns;
                         const mines = tour.mines || hop.danger === "mines";
                         const extra = deliveryValue(place, goods, turn) * (hop.danger === "mines" ? MINE_PENALTY : 1);
                         if (!(extra > 0)) continue;
                         const turns = tour.turns + hop.turns;
-                        const score = (tour.value + extra) / Math.max(1, turns);
-                        if (tour.stops.length && extra / Math.max(1, hop.turns) < EXTRA_STOP * tour.score) continue;
-                        if (!best || score > best.score) best = { place, goods, fresh, hop, turn, turns, mines, value: tour.value + extra, score };
+                        const work = tour.effort + effort(hop);
+                        const score = (tour.value + extra) / Math.max(1, work);
+                        if (tour.stops.length && extra / Math.max(1, effort(hop)) < EXTRA_STOP * tour.score) continue;
+                        if (!best || score > best.score) best = { place, goods, fresh, hop, turn, turns, work, mines, value: tour.value + extra, score };
                     }
                     if (!best) break;
 
@@ -727,7 +814,7 @@
                     const hold = { ...tour.hold };
                     for (const g of GOODS) hold[g] -= best.goods[g] - best.fresh[g];
                     tour = {
-                        ...tour, hold, loaded, stops, refuel: fuel, value: best.value, turns: best.turns, mines: best.mines,
+                        ...tour, hold, loaded, stops, refuel: fuel, value: best.value, turns: best.turns, effort: best.work, mines: best.mines,
                         score: best.score, room: tour.room - cargoOf(best.fresh),
                     };
                 }
@@ -736,6 +823,7 @@
 
             function bestFor(state) {
                 state.shortOfFuel = false;
+                state.noWay = false;
                 const takers = all.filter((place) => GOODS.some((g) => wants(place, g) > 0));
                 const wanted = GOODS.filter((g) => takers.some((place) => wants(place, g) > 0));
                 let best = null;
@@ -792,7 +880,7 @@
                     let from = ship;
                     for (const point of ship.route) {
                         const distance = api.distance(from, point);
-                        state.turn += Math.max(1, Math.ceil(distance / Math.max(1, ship.currentSpeed)));
+                        state.turn += Math.max(1, Math.ceil(Math.max(0, distance - (api.wellAt ? api.wellAt(point) : 0)) / Math.max(1, ship.currentSpeed)));
                         state.fuel -= burn(ship, state.hold, Math.max(0, state.fuel), distance);
                         from = point;
                     }
@@ -847,7 +935,8 @@
             }
             for (const state of states)
                 if (state.usable && !state.tours.length && !state.reason)
-                    state.reason = state.shortOfFuel ? "zu wenig Treibstoff für lohnende Touren" : "nichts Lohnendes in Reichweite";
+                    state.reason = state.shortOfFuel ? "zu wenig Treibstoff für lohnende Touren"
+                        : state.noWay ? "nichts Lohnendes auf erlaubten Wegen erreichbar" : "nichts Lohnendes in Reichweite";
 
             const uncovered = {};
             for (const place of all)
@@ -872,12 +961,16 @@
         for (const g of GOODS) moves[g] = 0;
         for (const f of tour.refuel.list) if (f.place === place) moves.neutronium += f.amount;
         let target = null;
-        if (tour.pickup && tour.approach.distance > 0) target = tour.pickup;
-        else {
+        let via = [];
+        if (tour.pickup && tour.approach.distance > 0) {
+            target = tour.pickup;
+            via = tour.approach.via;
+        } else {
             if (tour.pickup) for (const g of GOODS) moves[g] += tour.loaded[g] - (tour.unloaded ? tour.unloaded[g] : 0);
             for (const stop of tour.stops) {
                 if (stop.leg.distance > 0) {
                     target = stop.place;
+                    via = stop.leg.via;
                     break;
                 }
                 for (const g of GOODS) moves[g] -= stop.goods[g];
@@ -886,6 +979,7 @@
         return {
             ship: state.ship.id, tug: state.ship.tug ? state.ship.tug.id : 0, planet: place ? place.id : 0, moves, warp: state.ship.warp,
             target: target && { id: target.id, x: target.x, y: target.y },
+            via: (via || []).map((p) => ({ x: p.x, y: p.y })), // Zwischenhalte vor dem Ziel
         };
     }
 
@@ -895,7 +989,7 @@
     // tug: Schlepper. Er bekommt Treibstoff, Ziel und Warp, der Frachter die Fracht.
     const LOADS = [...GOODS, "neutronium"];
     const courseOf = (ship) => ({ x: ship.targetx, y: ship.targety, warp: ship.warp, waypoints: ship.waypoints });
-    const sameCourse = (a, b) => a.x === b.x && a.y === b.y && a.warp === b.warp && (a.waypoints || []).length === (b.waypoints || []).length;
+    const sameCourse = (a, b) => a.x === b.x && a.y === b.y && a.warp === b.warp && JSON.stringify(a.waypoints || []) === JSON.stringify(b.waypoints || []);
 
     function applyStep(ship, planet, step, limits, tug = null) {
         const flying = tug || ship;
@@ -921,7 +1015,8 @@
             holder(g)[g] += step.moves[g];
         }
         if (step.target) {
-            Object.assign(flying, { targetx: step.target.x, targety: step.target.y, waypoints: [], warp: step.warp });
+            const [first, ...rest] = [...(step.via || []), { x: step.target.x, y: step.target.y }];
+            Object.assign(flying, { targetx: first.x, targety: first.y, waypoints: rest, warp: step.warp });
             // Ein Frachter mit eigenem Kurs und Tempo könnte sich losreißen.
             if (tug) Object.assign(ship, { targetx: ship.x, targety: ship.y, waypoints: [], warp: 0 });
         }
@@ -1060,7 +1155,11 @@
             if (vgap.readOnly || vgap.isAdminView || vgap.isMentorView || vgap.editmode) return "Das Spiel ist nur zum Ansehen offen";
             if (!isFn(vgap.isGameFinished) || !isFn(vgap.save) || !isFn(vgap.loadWaypoints) || !isFn(vgap.planetAt) || !isFn(vgap.isTowTarget))
                 return "Der Planets.nu-Client hat sich geändert";
-            if (vgap.isGameFinished()) return "Das Spiel ist beendet";
+            try {
+                if (vgap.isGameFinished()) return "Das Spiel ist beendet";
+            } catch (e) {
+                return "Der Spielstand ist noch nicht vollständig geladen";
+            }
             if (vgap.settings.isacademy) return "In Academy-Spielen gelten andere Regeln";
             return null;
         },
@@ -1076,9 +1175,13 @@
             if (tug && vgap.isTowTarget(tug.id)) throw new Error("der Schlepper wird selbst geschleppt");
             if ([ship, tug].some((s) => s && s.automation && s.automation.goal && s.automation.goal.goal > 0)) throw new Error("der Autopilot des Schiffs ist an");
             if (step.target) {
-                const end = {};
-                vgap.getSphereDistance(ship.x, ship.y, step.target.x, step.target.y, end);
-                if (end.x !== step.target.x || end.y !== step.target.y) throw new Error("der Weg geht über den Kartenrand, bitte selbst setzen");
+                let from = ship;
+                for (const point of [...step.via, step.target]) {
+                    const end = {};
+                    vgap.getSphereDistance(from.x, from.y, point.x, point.y, end);
+                    if (end.x !== point.x || end.y !== point.y) throw new Error("der Weg geht über den Kartenrand, bitte selbst setzen");
+                    from = point;
+                }
             }
             const planet = step.planet ? vgap.myplanets.find((p) => p.id === step.planet) : null;
             const record = applyStep(ship, planet, step, { room: vgap.sh.freeCargo(ship), tank: vgap.getHull((tug || ship).hullid).fueltank }, tug);
@@ -1175,7 +1278,24 @@
     const travel = {
         distance: (a, b) => vgap.getSphereDistance(a.x, a.y, b.x, b.y),
         // Der Warpschacht zieht Schiffe bis 3 Lichtjahre Abstand an. 2 lässt Luft für Rundung.
-        wellRadius: (place) => (vgap.gameUsesWarpWells() && !(place.row.planet.debrisdisk > 0) ? 2 : 0),
+        wellRadius: (place) => (vgap.gameUsesWarpWells() && !((place.planet || place.row.planet).debrisdisk > 0) ? 2 : 0),
+        wellAt: (point) => {
+            const planet = vgap.planetAt(point.x, point.y);
+            return planet ? travel.wellRadius({ planet }) : 0;
+        },
+        get sphere() {
+            return !!vgap.settings.sphere;
+        },
+        // Planeten, an denen ein Schiff für Scanner verborgen ist. Der Besitzer
+        // des Planeten sieht es und jeder, der selbst ein Schiff dort hat.
+        // Deshalb keine fremden Planeten und keine mit bekannten fremden Schiffen.
+        stopovers() {
+            const friend = (id) => !id || id === vgap.player.id || vgap.allied(id);
+            const watched = new Set(vgap.ships.filter((s) => !friend(s.ownerid)).map((s) => s.x + "," + s.y));
+            return vgap.planets
+                .filter((p) => p.id > 0 && !(p.debrisdisk > 0) && friend(p.ownerid) && !watched.has(p.x + "," + p.y))
+                .map((p) => ({ id: p.id, name: p.name, x: p.x, y: p.y, planet: p }));
+        },
         captureRadius: (place) => (travel.wellRadius(place) ? 3 : 0),
         fuelUse(ship, goods, fuel, distance) {
             if (!(distance > 0)) return 0;
@@ -1246,6 +1366,7 @@
         try {
             const stored = JSON.parse(localStorage.getItem(STORAGE_PREFIX + "settings")) || {};
             if (Object.prototype.hasOwnProperty.call(GOALS, stored.goal)) merged.goal = stored.goal;
+            if (Object.prototype.hasOwnProperty.call(ROUTES, stored.safety)) merged.safety = stored.safety;
             for (const [key] of FLAG_SETTINGS) if (typeof stored[key] === "boolean") merged[key] = stored[key];
             for (const [key, , min, max] of NUMBER_SETTINGS)
                 if (Number.isFinite(stored[key])) merged[key] = clamp(Math.round(stored[key]), min, max);
@@ -1512,7 +1633,8 @@
         };
         const step = (turn, text) => "<div class='gp-step'><b>" + (turn === 0 ? "Jetzt" : "Zug +" + turn) + "</b> " + escapeHtml(text) + "</div>";
         const has = (goods) => GOODS.some((g) => goods[g] > 0);
-        const flight = (hop, place) => " → Warp " + state.ship.warp + " nach " + placeName(place) + " (" + Math.round(hop.distance) + " Lj)";
+        const flight = (hop, place) => " → Warp " + state.ship.warp + " nach " + placeName(place) + " (" + Math.round(hop.distance) + " Lj" +
+            (hop.via.length ? ", Halt an " + hop.via.map((p) => p.id).join(", ") : "") + ")";
         let html = "";
         let turn = tour.begin;
         let doing = [];
@@ -1540,6 +1662,9 @@
         html += step(turn, doing.filter(Boolean).join(", "));
         const last = tour.stops[tour.stops.length - 1];
         if (has(last.left)) html += "<div class='gp-step'><b>An Bord bleibt</b> " + escapeHtml(amounts(last.left)) + "</div>";
+        const open = tour.stops.reduce((sum, stop) => sum + stop.leg.open, tour.approach.open);
+        html += open ? "<div class='gp-step gp-need'>Im Raum sichtbar: " + (open === 1 ? "1 Zug" : open + " Züge") + "</div>"
+            : "<div class='gp-step gp-surplus'>Jeden Zug an einem Planeten</div>";
         if (tour.mines) html += "<div class='gp-step gp-danger'>Führt durch ein fremdes Minenfeld</div>";
         const button = index === 0 && firstStep(state) && !game.lockedBecause()
             ? "<button class='gp-apply' title='Führt nur den Schritt „Jetzt“ aus: umladen, tanken, Ziel und Warp setzen'>Übernehmen</button>" : "";
@@ -1616,10 +1741,16 @@
             state.tours.forEach((tour, i) => {
                 ctx.globalAlpha = i ? 0.35 : 0.95;
                 ctx.strokeStyle = ctx.fillStyle = tour.mines ? "#ff7b7b" : "#7fdc8f";
-                if (tour.pickup) line(tour.from, tour.pickup, true);
+                const path = (from, hop, to, dashed) => {
+                    for (const point of [...hop.via, to]) {
+                        line(from, point, dashed);
+                        from = point;
+                    }
+                };
+                if (tour.pickup) path(tour.from, tour.approach, tour.pickup, true);
                 let from = tour.pickup || tour.from;
                 for (const stop of tour.stops) {
-                    line(from, stop.place, false);
+                    path(from, stop.leg, stop.place, false);
                     from = stop.place;
                 }
             });
@@ -1629,6 +1760,8 @@
     function renderSettings() {
         panel.querySelector("#gp-goal").innerHTML = Object.entries(GOALS).map(([key, g]) =>
             "<option value='" + key + "'" + (key === settings.goal ? " selected" : "") + ">" + escapeHtml(g.label) + "</option>").join("");
+        panel.querySelector("#gp-safety").innerHTML = Object.entries(ROUTES).map(([key, way]) =>
+            "<option value='" + key + "'" + (key === settings.safety ? " selected" : "") + ">" + escapeHtml(way.label) + "</option>").join("");
         panel.querySelector("#gp-settings").innerHTML = NUMBER_SETTINGS.map(([key, label, min, max]) =>
             "<label>" + escapeHtml(label) + " <input type='number' min='" + min + "' max='" + max + "' data-setting='" + key +
             "' value='" + settings[key] + "'></label>").join("") + FLAG_SETTINGS.map(([key, label]) => "<label>" + escapeHtml(label) + " <input type='checkbox' data-flag='" + key + "'" +
@@ -1740,6 +1873,7 @@
         panel.id = "gp-panel";
         panel.innerHTML = "<div id='gp-compat'></div><div class='gp-bar'><button data-view='planets'>Planeten</button>" +
             "<button data-view='tours'>Touren</button></div><div class='gp-bar'><select id='gp-goal' title='Ziel der Planung'></select>" +
+            "<select id='gp-safety' title='Frachterwege: Tempo gegen Sicherheit'></select>" +
             "<button id='gp-refresh'>Neu berechnen</button><button id='gp-settings-toggle'>Einstellungen</button>" +
             "<button id='gp-close'>Schließen</button></div><div id='gp-settings'></div><div id='gp-results'></div>";
         document.body.appendChild(panel);
@@ -1761,6 +1895,10 @@
         panel.addEventListener("change", (e) => {
             if (e.target.id === "gp-goal") {
                 settings.goal = e.target.value;
+                return change();
+            }
+            if (e.target.id === "gp-safety") {
+                settings.safety = e.target.value;
                 return change();
             }
             const flag = e.target.getAttribute("data-flag");

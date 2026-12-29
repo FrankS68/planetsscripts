@@ -135,8 +135,7 @@ test("Zufallspläne halten Laderaum, Tank und Bestände ein", () => {
             let fuel = s.ship.fuel;
             let aboard = { ...s.ship.hold };
             let pos = s.ship;
-            const fly = (to) => {
-                const d = Math.hypot(pos.x - to.x, pos.y - to.y);
+            const fly = (to, d) => {
                 fuel -= travel().fuelUse(s.ship, aboard, fuel, d);
                 assert.ok(fuel >= 0, "Tank leer");
                 pos = to;
@@ -153,7 +152,7 @@ test("Zufallspläne halten Laderaum, Tank und Bestände ein", () => {
                 };
                 tank(tour.from.place);
                 if (tour.pickup) {
-                    if (tour.approach.distance) fly(tour.pickup);
+                    if (tour.approach.distance) fly(tour.pickup, tour.approach.distance);
                     tank(tour.pickup);
                     for (const g of GOODS) {
                         aboard[g] += tour.loaded[g] - (tour.unloaded ? tour.unloaded[g] : 0);
@@ -163,7 +162,7 @@ test("Zufallspläne halten Laderaum, Tank und Bestände ein", () => {
                 }
                 assert.ok(mass(aboard) <= 200, "Laderaum");
                 for (const stop of tour.stops) {
-                    if (stop.leg.distance) fly(stop.place);
+                    if (stop.leg.distance) fly(stop.place, stop.leg.distance);
                     for (const g of GOODS) {
                         aboard[g] -= stop.goods[g];
                         assert.ok(aboard[g] >= 0, "mehr abgeladen als an Bord");
@@ -180,4 +179,35 @@ test("Zufallspläne halten Laderaum, Tank und Bestände ein", () => {
         for (const row of rows) assert.ok((fuelTaken[row.planet.id] || 0) <= row.planet.neutronium, "Neutronium");
     }
     assert.ok(tours > 100, String(tours));
+});
+
+test("Wege: schnell direkt, sicher über Planeten, ausgewogen wägt ab", () => {
+    // 1 -> 2 sind 200 Lj: direkt 3 Züge, davon 2 Zugenden im Raum.
+    const rows = [place(1, 0, 0, { surplus: { clans: 500 } }), place(2, 200, 0, { need: { clans: 90 }, gain: 100 })];
+    const near = [{ id: 11, x: 70, y: 10, planet: {} }, { id: 12, x: 135, y: 10, planet: {} }];
+    const leg = (safety, stopovers) => {
+        const tour = plan(rows, [ship(1, 0, 0, { fuel: 200 })], { stopovers: () => stopovers }, { safety }).states[0].tours[0];
+        return tour && { ...tour.stops[0].leg, ids: tour.stops[0].leg.via.map((p) => p.id) };
+    };
+    assert.deepEqual([leg("fast", near).ids, leg("fast", near).open], [[], 2]);
+    for (const safety of ["balanced", "safe"]) {
+        const way = leg(safety, near);
+        assert.deepEqual([way.ids, way.open, way.turns], [[11, 12], 0, 3]);
+    }
+    // Ohne Zwischenhalte: ausgewogen fliegt trotzdem, sicher nicht.
+    assert.equal(leg("balanced", []).open, 2);
+    assert.equal(leg("safe", []), undefined);
+    // Ein Umweg von vielen Zügen lohnt ausgewogen nicht, sicher schon.
+    const far = [[0, 80], [0, 160], [0, 240], [80, 240], [160, 240], [200, 240], [200, 160], [200, 80]].map(([x, y], i) => ({ id: 20 + i, x, y, planet: {} }));
+    assert.ok(leg("balanced", far).turns <= 4);
+    assert.deepEqual([leg("safe", far).turns, leg("safe", far).open], [9, 0]);
+});
+
+test("ein Umweg führt an tödlichen Strecken vorbei", () => {
+    const rows = [place(1, 0, 0, { surplus: { clans: 500 } }), place(2, 80, 0, { need: { clans: 90 }, gain: 100 })];
+    const danger = (s, a, b) => (a.y === 0 && b.y === 0 ? "deadly" : null);
+    const tour = plan(rows, [ship(1, 0, 0)], { danger, stopovers: () => [{ id: 9, x: 40, y: 40, planet: {} }] }, { safety: "fast" }).states[0].tours[0];
+    assert.deepEqual(tour.stops[0].leg.via.map((p) => p.id), [9]);
+    const step = firstStep({ ship: ship(1, 0, 0), tours: [tour], heading: null });
+    assert.deepEqual(step.via, [{ x: 40, y: 40 }]);
 });

@@ -94,3 +94,12 @@ test("im Schlepp: Fracht an den Frachter, Treibstoff und Kurs an den Schlepper",
     assert.equal(JSON.stringify([s, tug, p]), before);
     assert.throws(() => applyStep(s, p, step, limits, { ...tug, x: 9 }), /selben Ort/);
 });
+
+test("Zwischenhalte werden zu Wegpunkten, das Ziel kommt zuletzt", () => {
+    const s = ship();
+    const step = { ...firstStep(state()), via: [{ x: 30, y: 5 }, { x: 60, y: 5 }] };
+    const record = applyStep(s, planet(), step, limits);
+    assert.deepEqual([s.targetx, s.targety, s.waypoints], [30, 5, [{ x: 60, y: 5 }, { x: 80, y: 0 }]]);
+    undoStep(record);
+    assert.deepEqual(s.waypoints, []);
+});
