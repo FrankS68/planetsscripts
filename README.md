@@ -42,8 +42,12 @@ Installationsseite. Neue Versionen holt Tampermonkey danach selbst. Beides klapp
 - **Vorschlag je Schiff:** wo laden, wie viel Neutronium tanken, wohin fliegen, was abladen. Bis zu drei Touren
   hintereinander mit je bis zu vier Halten. „Diesen Zug losschicken“ steht oben.
 - **Frachter** sind unbewaffnete eigene Schiffe mit mindestens 20 kt Laderaum. Merlin, Raffinerie und Schiffe, die
-  schleppen, bleiben außen vor. Bewaffnete lassen sich in den Einstellungen dazunehmen. **auslassen** nimmt ein
+  schleppen, laden selbst nichts. Bewaffnete lassen sich in den Einstellungen dazunehmen. **auslassen** nimmt ein
   Schiff dauerhaft aus der Planung (je Spiel gemerkt).
+- **Schleppen:** Zieht ein eigenes Schiff mit mindestens zwei Triebwerken den Frachter (Auftrag „Tow“, beide am selben
+  Ort), plant das Skript beide als Einheit: Tempo, Tank und Verbrauch des Schleppers, Laderaum des Frachters. BR4, BR5
+  und Meteor fliegen doppelt so weit (Warp 9: 162 Lj). Den Schleppauftrag gibst du selbst, das Skript
+  schlägt keine Schlepper vor.
 - **Unterwegs:** Laufende Flugbefehle bleiben gültig. Die Fracht zählt am Ziel als geliefert, geplant wird erst ab
   der Ankunft. Fliegt ein Schiff zu einem Ziel ohne eigenen Planeten, wird es nicht verplant.
 - **Auswahl:** Eingeplant wird immer die Tour mit dem größten Nutzen je Flugzug (Mehrertrag bis zum Ende des
@@ -52,6 +56,17 @@ Installationsseite. Neue Versionen holt Tampermonkey danach selbst. Beides klapp
 - **Flug:** höchster sparsamer Warp des Antriebs, Verbrauch aus dem Spielclient, Reserve von 2 kt. Am Ziel muss der
   Tank für den leeren Rückflug reichen oder sich dort füllen lassen. Strecken durch Sternhaufen, Schwarze Löcher und
   (bei schweren Schiffen) Trümmerfelder sind gesperrt, bekannte fremde Minenfelder zählen halb und werden gemeldet.
+- **Tempo oder Sicherheit** (Auswahl oben im Panel): Im freien Raum sehen Gegner ein Schiff auf dem Scanner, an einem
+  Planeten nur dessen Besitzer und wer selbst ein Schiff dort hat.
+  - *Schnell*: kürzester Weg.
+  - *Ausgewogen* (Vorgabe): Ein Zugende im freien Raum zählt wie ein Zug länger. Umwege über Planeten nimmt das Skript
+    also, wenn sie wenig kosten.
+  - *Sicher*: jeder Zug endet an einem Planeten. Ziele ohne solchen Weg werden nicht angeflogen. Nur wer schon im
+    Raum steht, darf bis zum ersten Planeten zwei Züge brauchen.
+
+  Zwischenhalte sind eigene, verbündete und unbesetzte Planeten ohne bekannte fremde Schiffe. Ob ein unbesetzt
+  gemeldeter Planet inzwischen einem Gegner gehört, kann das Skript nicht wissen. Jede Tour zeigt, wie viele Züge das
+  Schiff im Raum sichtbar ist. **Übernehmen** setzt die Zwischenhalte als Wegpunkte.
 - **Karte:** Linien in der Ansicht „Touren“, gestrichelt = Anflug zum Ladeplatz, blass = spätere Tour, rot =
   Minenfeld.
 
@@ -64,10 +79,13 @@ Installationsseite. Neue Versionen holt Tampermonkey danach selbst. Beides klapp
 - Vor dem Ändern wird neu gerechnet. Weicht der Vorschlag vom angezeigten ab oder fehlen Ladung, Platz oder
   Treibstoff, bleibt alles, wie es ist.
 - Gesperrt bei: vergangenem Zug, beendetem oder nur zum Ansehen geöffnetem Spiel, Academy, offenem Umladefenster,
-  Autopilot, geschlepptem Schiff, Weg über den Kartenrand und den Aufträgen Landen, Schleppen und Abfangen.
+  Autopilot, Weg über den Kartenrand und den Aufträgen Landen, Schleppen und Abfangen.
+- Im Schlepp geht die Fracht an den Frachter, Treibstoff, Ziel und Warp an den Schlepper. Der Frachter bekommt Warp 0,
+  damit er sich nicht losreißt.
 - **rückgängig** geht bis zum Neuladen des Zugs, solange am Schiff nichts weiter geändert wurde.
 
-**Grenzen:** Der Treibstoff geht in die Machbarkeit ein, nicht in den Nutzen. Neue Planeten zu besiedeln plant das
+**Grenzen:** Der Treibstoff geht in die Machbarkeit ein, nicht in den Nutzen. Die Sicherheit richtet sich nur nach der
+Sichtbarkeit, nicht danach, wie nah Gegner sind. Neue Planeten zu besiedeln plant das
 Skript nicht: Clans, die dafür an Bord sind, verteilt es an eigene Planeten (solche Schiffe auslassen). Feindliche
 Schiffe berücksichtigt es nicht. Spätere Touren rechnen mit den heutigen Beständen. Verteidigung wird nicht
 vorgeschlagen. Neu entstehende Mineralien im Boden sind nicht eingerechnet. Für die Horwasp rechnet das
