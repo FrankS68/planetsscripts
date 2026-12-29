@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Planets.nu - Growth Planner
 // @namespace    planetsscripts
-// @version      0.5.0
+// @version      0.5.1
 // @description  Zeigt pro Planet, was das Wachstum bremst, was fehlt, was übrig ist, und schlägt Steuern, Fabriken, Minen und Frachtertouren vor. Ändert Spieldaten nur beim Klick auf „Übernehmen“.
 // @license      Apache-2.0
 // @homepageURL  https://github.com/FrankS68/planetsscripts
@@ -1825,7 +1825,7 @@
     // ---------- Panel ----------
 
     const CSS = `
-#gp-toggle { padding: 6px 10px; background: #1d2533; color: #7fd4ff; border: 1px solid #7fd4ff; border-radius: 4px;
+#gp-toggle { padding: 6px 10px; background: #722f37; color: #fff; border: 1px solid #b5656f; border-radius: 4px;
   font: 13px sans-serif; cursor: pointer; display: none; }
 #gp-panel { position: fixed; left: 10px; bottom: 46px; z-index: 10001; width: 470px; max-width: calc(100vw - 20px); max-height: 75vh;
   overflow-y: auto; box-sizing: border-box; background: rgba(20, 26, 38, 0.96); color: #dde; border: 1px solid #7fd4ff;
@@ -1866,7 +1866,7 @@
 
         const toggle = document.createElement("button");
         toggle.id = "gp-toggle";
-        toggle.textContent = "Wachstum";
+        toggle.textContent = "Logistik";
         addToButtonBar(toggle, BUTTON_ORDER);
 
         panel = document.createElement("div");
