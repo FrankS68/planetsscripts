@@ -46,8 +46,12 @@ Installationsseite. Neue Versionen holt Tampermonkey danach selbst. Beides klapp
   Schiff dauerhaft aus der Planung (je Spiel gemerkt).
 - **Schleppen:** Zieht ein eigenes Schiff mit mindestens zwei Triebwerken den Frachter (Auftrag „Tow“, beide am selben
   Ort), plant das Skript beide als Einheit: Tempo, Tank und Verbrauch des Schleppers, Laderaum des Frachters. BR4, BR5
-  und Meteor fliegen doppelt so weit (Warp 9: 162 Lj). Den Schleppauftrag gibst du selbst, das Skript
-  schlägt keine Schlepper vor.
+  und Meteor fliegen doppelt so weit (Warp 9: 162 Lj).
+- **Schlepper vorschlagen:** BR4, BR5 und Meteore stehen ganz unten unter „Schlepper“. Nur dort mit **freigeben**
+  markierte benutzt das Skript (je Spiel gemerkt, anfangs keiner). Es schlägt einen vor, wenn die Tour damit
+  mindestens 15 % mehr Nutzen je Zug bringt. Steht der Schlepper woanders, fliegt er zuerst zum Frachter, der solange
+  wartet. Erst am selben Ort setzt **Übernehmen** den Auftrag „Tow“ und ersetzt damit den bisherigen Auftrag. Das
+  Gespann bleibt zusammen, bis du den Auftrag im Spiel änderst.
 - **Unterwegs:** Laufende Flugbefehle bleiben gültig. Die Fracht zählt am Ziel als geliefert, geplant wird erst ab
   der Ankunft. Fliegt ein Schiff zu einem Ziel ohne eigenen Planeten, wird es nicht verplant.
 - **Auswahl:** Eingeplant wird immer die Tour mit dem größten Nutzen je Flugzug (Mehrertrag bis zum Ende des

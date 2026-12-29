@@ -1,7 +1,7 @@
 // Prüft die Tourenplanung ohne Browser. Flug und Verbrauch sind vereinfacht.
 const test = require("node:test");
 const assert = require("node:assert");
-const { createTransport, firstStep, DEFAULT_SETTINGS } = require("../growth-planner.user.js");
+const { createTransport, firstStep, tugStep, DEFAULT_SETTINGS } = require("../growth-planner.user.js");
 
 const GOODS = ["clans", "supplies", "duranium", "tritanium", "molybdenum", "megacredits"];
 const CARGO = GOODS.slice(0, 5);
@@ -210,4 +210,39 @@ test("ein Umweg führt an tödlichen Strecken vorbei", () => {
     assert.deepEqual(tour.stops[0].leg.via.map((p) => p.id), [9]);
     const step = firstStep({ ship: ship(1, 0, 0), tours: [tour], heading: null });
     assert.deepEqual(step.via, [{ x: 40, y: 40 }]);
+});
+
+const tug = (id, x, y, over = {}) => ({
+    id, name: "M" + id, hull: "Meteor", x, y, raw: {}, warp: 9, speed: 162, currentSpeed: 162, route: [], fuel: 250, tank: 285, hold: none(), ...over,
+});
+const planTow = (rows, ships, tugs) => createTransport(travel(), DEFAULT_SETTINGS).plan(rows, ships, tugs);
+const farRows = () => [place(1, 0, 0, { surplus: { clans: 500 } }), place(2, 160, 0, { need: { clans: 90 }, gain: 100 }), place(3, 0, 160, {})];
+
+test("Schlepper am selben Ort wird vorgeschlagen und halbiert die Flugzeit", () => {
+    const { states } = planTow(farRows(), [ship(1, 0, 0)], [tug(46, 0, 0)]);
+    assert.equal(states[0].pairing.tug.id, 46);
+    assert.equal(states[0].tours[0].stops[0].turn, 1);
+    const step = firstStep(states[0]);
+    assert.deepEqual([step.tow, step.tug, step.ship], [true, 46, 1]);
+    assert.equal(tugStep(states[0]), null);
+});
+
+test("Schlepper von woanders fliegt erst hin, danach wartet der Frachter auf ihn", () => {
+    const rows = [place(1, 0, 0, { surplus: { clans: 500 } }), place(2, 480, 0, { need: { clans: 90 }, gain: 100 }), place(3, 0, 160, {})];
+    const far = { fuel: 250, tank: 500 };
+    const [state] = planTow(rows, [ship(1, 0, 0, far)], [tug(46, 0, 160, { tank: 500, fuel: 400 })]).states;
+    assert.equal(state.tours[0].begin, 1);
+    assert.equal(firstStep(state), null);
+    const step = tugStep(state);
+    assert.deepEqual([step.ship, step.target.id, step.tow], [46, 1, false]);
+    const [next] = planTow(rows, [ship(1, 0, 0, far)], [tug(46, 0, 160, { tank: 500, fuel: 400, route: [{ x: 0, y: 0 }] })]).states;
+    assert.deepEqual([next.pairing.coming, next.tours[0].begin, firstStep(next), tugStep(next)], [true, 1, null, null]);
+});
+
+test("kein Schlepper, wenn er nichts bringt; jeder nur einmal", () => {
+    const near = [place(1, 0, 0, { surplus: { clans: 500 } }), place(2, 80, 0, { need: { clans: 90 }, gain: 100 })];
+    assert.equal(planTow(near, [ship(1, 0, 0)], [tug(46, 0, 0)]).states[0].pairing, undefined);
+    const rows = [...farRows(), place(4, 0, -160, { need: { clans: 90 }, gain: 100 })];
+    const { states } = planTow(rows, [ship(1, 0, 0), ship(2, 0, 0)], [tug(46, 0, 0)]);
+    assert.equal(states.filter((s) => s.pairing).length, 1);
 });
