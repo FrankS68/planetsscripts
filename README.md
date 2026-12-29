@@ -13,7 +13,7 @@ Userscripts / Plugins für [Planets.nu](https://planets.nu).
 
 ## Growth Planner
 
-`growth-planner.user.js` fügt unten links auf der Karte den Knopf **Wachstum** hinzu. Er zeigt für
+`growth-planner.user.js` fügt unten links auf der Karte den Knopf **Logistik** hinzu. Er zeigt für
 jeden eigenen Planeten, was das Wachstum bremst, was fehlt und was übrig ist, und schlägt Steuersätze,
 Fabriken und Minen vor. Die Ansicht **Touren** verteilt den Überschuss mit den vorhandenen Frachtern.
 Das Skript
