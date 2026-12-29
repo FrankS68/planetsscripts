@@ -15,7 +15,8 @@ Userscripts / Plugins für [Planets.nu](https://planets.nu).
 
 `growth-planner.user.js` fügt unten links auf der Karte den Knopf **Wachstum** hinzu. Er zeigt für
 jeden eigenen Planeten, was das Wachstum bremst, was fehlt und was übrig ist, und schlägt Steuersätze,
-Fabriken und Minen vor. Das Skript **liest nur**: Es ändert, speichert und sendet nichts im Spiel.
+Fabriken und Minen vor. Die Ansicht **Touren** verteilt den Überschuss mit den vorhandenen Frachtern.
+Das Skript **liest nur**: Es ändert, speichert und sendet nichts im Spiel.
 
 **[Installieren](https://raw.githubusercontent.com/FrankS68/planetsscripts/main/growth-planner.user.js)**: Mit Tampermonkey im Browser öffnet der Link die
 Installationsseite. Neue Versionen holt Tampermonkey danach selbst. Beides klappt nur, solange dieses Repository
@@ -27,7 +28,7 @@ Installationsseite. Neue Versionen holt Tampermonkey danach selbst. Beides klapp
 - **Fehlt:** Clans bis zum Ziel (Fabriken und Minen besetzt, Eingeborenensteuer ganz eingesammelt) und das
   Baumaterial dafür. Was der Planet in 3 Zügen selbst schafft, zählt nicht.
 - **Übrig:** was abgeholt werden kann. Bei Clans nur, was in einem Zug nachwächst oder über dem Klimalimit
-  liegt. Planeten mit Sternenbasis behalten MC und Mineralien.
+  liegt. Planeten mit Sternenbasis behalten ihre Mineralien und 2000 MC (einstellbar).
 - **Steuern:** Das Skript spielt drei Pläne (keine Steuer, Zufriedenheit halten, bis 100 steigen lassen und
   dann kräftig) 20 Züge weiter und nimmt den besten für das gewählte Ziel. Unter 70 Zufriedenheit fällt es
   dabei nicht.
@@ -35,7 +36,27 @@ Installationsseite. Neue Versionen holt Tampermonkey danach selbst. Beides klapp
   zählt, sind Faustwerte (`GOALS` im Skript).
 - Klick auf den Namen wählt den Planeten auf der Karte, **+** zeigt Einzelheiten.
 
-**Grenzen:** Fracht auf Schiffen und schon laufende Lieferungen zählen nicht mit. Verteidigung wird nicht
+### Touren
+
+- **Vorschlag je Schiff:** wo laden, wie viel Neutronium tanken, wohin fliegen, was abladen. Bis zu drei Touren
+  hintereinander mit je bis zu vier Halten. „Diesen Zug losschicken“ steht oben.
+- **Frachter** sind unbewaffnete eigene Schiffe mit mindestens 20 kt Laderaum. Merlin, Raffinerie und Schiffe, die
+  schleppen, bleiben außen vor. Bewaffnete lassen sich in den Einstellungen dazunehmen. **auslassen** nimmt ein
+  Schiff dauerhaft aus der Planung (je Spiel gemerkt).
+- **Unterwegs:** Laufende Flugbefehle bleiben gültig. Die Fracht zählt am Ziel als geliefert, geplant wird erst ab
+  der Ankunft. Fliegt ein Schiff zu einem Ziel ohne eigenen Planeten, wird es nicht verplant.
+- **Auswahl:** Eingeplant wird immer die Tour mit dem größten Nutzen je Flugzug (Mehrertrag bis zum Ende des
+  Planungszeitraums, dazu Faustwerte für Mineralien und MC an einer Sternenbasis). Das ist eine gute Näherung,
+  kein bewiesenes Optimum.
+- **Flug:** höchster sparsamer Warp des Antriebs, Verbrauch aus dem Spielclient, Reserve von 2 kt. Am Ziel muss der
+  Tank für den leeren Rückflug reichen oder sich dort füllen lassen. Strecken durch Sternhaufen, Schwarze Löcher und
+  (bei schweren Schiffen) Trümmerfelder sind gesperrt, bekannte fremde Minenfelder zählen halb und werden gemeldet.
+- **Karte:** Linien in der Ansicht „Touren“, gestrichelt = Anflug zum Ladeplatz, blass = spätere Tour, rot =
+  Minenfeld.
+
+**Grenzen:** Der Treibstoff geht in die Machbarkeit ein, nicht in den Nutzen. Neue Planeten zu besiedeln plant das
+Skript nicht: Clans, die dafür an Bord sind, verteilt es an eigene Planeten (solche Schiffe auslassen). Feindliche
+Schiffe berücksichtigt es nicht. Spätere Touren rechnen mit den heutigen Beständen. Verteidigung wird nicht
 vorgeschlagen. Neu entstehende Mineralien im Boden sind nicht eingerechnet. Für die Horwasp rechnet das
 Skript nicht. Für den Knopf muss ein Spiel mit aktuellem Zug offen sein.
 
