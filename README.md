@@ -17,6 +17,11 @@ Userscripts / Plugins für [Planets.nu](https://planets.nu).
 jeden eigenen Planeten, was das Wachstum bremst, was fehlt und was übrig ist, und schlägt Steuersätze,
 Fabriken und Minen vor. Das Skript **liest nur**: Es ändert, speichert und sendet nichts im Spiel.
 
+**[Installieren](https://raw.githubusercontent.com/FrankS68/planetsscripts/main/growth-planner.user.js)**: Mit Tampermonkey im Browser öffnet der Link die
+Installationsseite. Neue Versionen holt Tampermonkey danach selbst. Beides klappt nur, solange dieses Repository
+öffentlich ist. In Chrome muss bei Tampermonkey „Nutzerskripts zulassen“ eingeschaltet sein
+(`chrome://extensions` → Details). Für ein Update muss `@version` im Skriptkopf erhöht werden.
+
 - **Reihenfolge:** Planeten in Gefahr zuerst, dann nach Mehrertrag je Zug (MC + Supplies + kt Mineralien,
   1:1 gezählt), wenn der Bedarf gedeckt wäre.
 - **Fehlt:** Clans bis zum Ziel (Fabriken und Minen besetzt, Eingeborenensteuer ganz eingesammelt) und das

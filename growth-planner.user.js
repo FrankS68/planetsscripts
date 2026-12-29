@@ -1,9 +1,12 @@
 // ==UserScript==
 // @name         Planets.nu - Growth Planner
 // @namespace    planetsscripts
-// @version      0.1.0
+// @version      0.1.1
 // @description  Zeigt pro Planet, was das Wachstum bremst, was fehlt, was übrig ist, und schlägt Steuern, Fabriken und Minen vor. Ändert nichts am Zug.
 // @license      Apache-2.0
+// @homepageURL  https://github.com/FrankS68/planetsscripts
+// @downloadURL  https://raw.githubusercontent.com/FrankS68/planetsscripts/main/growth-planner.user.js
+// @updateURL    https://raw.githubusercontent.com/FrankS68/planetsscripts/main/growth-planner.user.js
 // @match        https://planets.nu/*
 // @match        https://play.planets.nu/*
 // @match        https://test.planets.nu/*
