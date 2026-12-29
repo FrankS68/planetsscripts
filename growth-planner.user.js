@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Planets.nu - Growth Planner
 // @namespace    planetsscripts
-// @version      0.1.1
-// @description  Zeigt pro Planet, was das Wachstum bremst, was fehlt, was übrig ist, und schlägt Steuern, Fabriken und Minen vor. Ändert nichts am Zug.
+// @version      0.2.0
+// @description  Zeigt pro Planet, was das Wachstum bremst, was fehlt, was übrig ist, und schlägt Steuern, Fabriken, Minen und Frachtertouren vor. Ändert nichts am Zug.
 // @license      Apache-2.0
 // @homepageURL  https://github.com/FrankS68/planetsscripts
 // @downloadURL  https://raw.githubusercontent.com/FrankS68/planetsscripts/main/growth-planner.user.js
@@ -16,8 +16,8 @@
 // ==/UserScript==
 
 /*
- * Stufe 1: Bedarfsliste. Das Skript liest nur. Es ändert, speichert und
- * sendet keine Spieldaten.
+ * Bedarfsliste je Planet und Tourenplan für die Frachter. Das Skript liest
+ * nur. Es ändert, speichert und sendet keine Spieldaten.
  *
  * Aufbau (Spiel-Adapter, gemeinsame Knopfleiste, Panel) nach dem
  * "planets.nu Turn Checker" 0.7.0 von derblondehans, Apache License 2.0:
@@ -64,6 +64,10 @@
         selfHelpTurns: 3, // was der Planet in dieser Zeit selbst schafft, ist kein Bedarf
         happinessFloor: 70, // darunter wächst die Bevölkerung nicht mehr
         minLoad: 20, // kleinere Mengen werden nicht als Bedarf oder Überschuss gezeigt
+        baseReserve: 2000, // MC, die ein Planet mit Sternenbasis behält
+        planTurns: 10, // so weit voraus beginnen neue Touren
+        armedToo: false,
+        drawLines: true,
     };
 
     const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
@@ -341,9 +345,9 @@
                 // Nur so viel, wie nachwächst oder ohnehin keinen Platz hat.
                 clans: need.clans ? 0 : show(Math.min(built.clans - target.clans, Math.max(growth, overfull))),
                 supplies: usesSupplies ? show(built.supplies - count - Math.max(0, credits - built.megacredits)) : 0,
-                megacredits: hasBase ? 0 : show(built.megacredits - credits),
+                megacredits: show(built.megacredits - credits - (hasBase ? settings.baseReserve : 0)),
             };
-            // Eine Sternenbasis braucht ihre Mineralien und MC selbst.
+            // Eine Sternenbasis braucht ihre Mineralien selbst.
             for (const m of MINERALS) surplus[m] = hasBase ? 0 : show(planet[m] || 0);
 
             // Mehrertrag je Zug, wenn der Bedarf gedeckt wäre. Beide Seiten mit
@@ -425,6 +429,11 @@
                     nextBase.need[mineral] = nextBase.base[mineral];
                     nextBase.surplus[mineral] = 0;
                 }
+            if (nextBase && settings.goal === "minerals") {
+                nextBase.isNextBase = true;
+                nextBase.need.megacredits = Math.max(nextBase.need.megacredits, nextBase.base.megacredits);
+                nextBase.surplus.megacredits = 0;
+            }
             rows.sort((a, b) => DANGER_FIRST(b) - DANGER_FIRST(a) || b.gain - a.gain || a.planet.id - b.planet.id);
             const totals = { need: {}, surplus: {} };
             for (const r of rows)
@@ -436,9 +445,424 @@
         return { analyse, analyseAll, simulate, bestTaxPlan, buildPlan, usefulMines, targetClans };
     }
 
+    // ====================================================================
+    // Touren: verteilt Überschüsse mit den vorhandenen Frachtern.
+    //
+    // Gierig: Von allen möglichen Touren aller Schiffe wird die mit dem
+    // größten Nutzen je Flugzug fest eingeplant, dann neu gerechnet. Das ist
+    // kein mathematisches Optimum, aber nachvollziehbar und schnell.
+    // ====================================================================
+
+    const CARGO = ["clans", "supplies", "duranium", "tritanium", "molybdenum"]; // belegt Laderaum; Neutronium liegt im Tank
+    const GOODS = [...CARGO, "megacredits"];
+    const MAX_SHIP_MC = 10000;
+    const MAX_STOPS = 4; // Abladestellen je Tour
+    const MAX_TOURS = 3; // Touren je Schiff
+    const EXTRA_STOP = 0.6; // ein weiterer Halt muss je Zug mindestens so viel vom Schnitt der Tour bringen
+    const MIN_SCORE = 5; // Nutzen je Zug, unter dem sich ein Flug nicht lohnt
+    const FUEL_RESERVE = 2;
+    const MINE_PENALTY = 0.5; // Touren durch fremde Minenfelder zählen nur halb
+
+    // Einmaliger Wert je Einheit an einer Sternenbasis, in MC. Faustwerte.
+    const BASE_MINERAL_VALUE = 0.5;
+    const BASE_MC_VALUE = 0.3;
+    const NEXT_BASE_VALUE = 3000; // alles Fehlende für die nächste Basis (nur Ziel "Mineralien")
+
+    function createTransport(api, settings) {
+        const mineralValue = settings.goal === "minerals" ? 2 * BASE_MINERAL_VALUE : BASE_MINERAL_VALUE;
+        const empty = () => ({ clans: 0, supplies: 0, duranium: 0, tritanium: 0, molybdenum: 0, megacredits: 0 });
+        const cargoOf = (goods) => goods.clans + goods.supplies + goods.duranium + goods.tritanium + goods.molybdenum;
+
+        // rows: Ergebnis von analyseAll. ships: siehe game.freighters().
+        function plan(rows, ships) {
+            const places = new Map();
+            for (const row of rows)
+                places.set(row.planet.id, {
+                    row, id: row.planet.id, name: row.planet.name, x: row.planet.x, y: row.planet.y,
+                    got: empty(), taken: empty(), stored: empty(),
+                    // Reihenfolge beim Beladen: Clans zuerst, dann das knappste Mineral.
+                    order: ["clans", "supplies", ...["duranium", "tritanium", "molybdenum"]
+                        .sort((a, b) => (row.planet[a] || 0) - (row.planet[b] || 0)), "megacredits"],
+                    fuel: Math.max(0, row.planet.neutronium || 0),
+                });
+            const all = [...places.values()];
+            const incoming = []; // { planet, ship, turn, goods, planned }
+
+            // ---------- Angebot, Bedarf, Nutzen ----------
+
+            // Clans wachsen nach, alles andere zählt mit dem heutigen Stand.
+            function available(place, good, turn) {
+                const surplus = place.row.surplus[good] || 0;
+                const today = surplus > 0 ? surplus + (good === "clans" ? place.row.growth * turn : 0) : 0;
+                return Math.max(0, today + place.stored[good] - place.taken[good]);
+            }
+
+            // Wie viel der Planet von einer Ware noch brauchen kann.
+            function wants(place, good) {
+                const { need, surplus, hasBase } = place.row;
+                if (hasBase && good !== "clans" && good !== "supplies" && !(surplus[good] > 0)) return Infinity;
+                return Math.max(0, (need[good] || 0) - place.got[good]);
+            }
+
+            // Mehrertrag je Zug durch das bisher Gelieferte. Material ohne
+            // Clans nützt nichts, deshalb zählt es nur mit deren Anteil.
+            function growthValue(row, got) {
+                const { need, gain } = row;
+                const clans = need.clans > 0 ? Math.min(1, got.clans / need.clans) : 1;
+                const mc = row.isNextBase ? 0 : need.megacredits;
+                const wanted = need.supplies + mc;
+                if (!(need.clans > 0) && !(wanted > 0)) return 0;
+                const material = wanted > 0
+                    ? (Math.min(got.supplies, need.supplies) + Math.min(got.megacredits, mc)) / wanted : 1;
+                if (!(need.clans > 0)) return gain * material;
+                return wanted > 0 ? gain * clans * (0.5 + 0.5 * material) : gain * clans;
+            }
+
+            function nextBaseShare(row, got) {
+                const goods = ["duranium", "tritanium", "molybdenum", "megacredits"].filter((g) => row.need[g] > 0);
+                if (!goods.length) return 0;
+                return goods.reduce((sum, g) => sum + Math.min(1, got[g] / row.need[g]), 0) / goods.length;
+            }
+
+            // Nutzen einer Lieferung in MC bis zum Ende des Planungszeitraums.
+            function deliveryValue(place, goods, turn) {
+                const { row, got } = place;
+                const after = { ...got };
+                for (const g of GOODS) after[g] += goods[g];
+                let value = (growthValue(row, after) - growthValue(row, got)) * Math.max(0, settings.horizon - turn);
+                if (row.isNextBase) value += NEXT_BASE_VALUE * (nextBaseShare(row, after) - nextBaseShare(row, got));
+                if (row.hasBase) {
+                    value += mineralValue * (goods.duranium + goods.tritanium + goods.molybdenum);
+                    if (wants(place, "megacredits") === Infinity) value += BASE_MC_VALUE * goods.megacredits;
+                }
+                return value;
+            }
+
+            // ---------- Flug ----------
+
+            const legs = new Map();
+            function leg(ship, from, to) {
+                // Die Gefahr hängt vom Rumpf ab, die Flugzeit vom Tempo.
+                const kind = ship.hull + ship.speed;
+                let known = legs.get(kind);
+                if (!known) legs.set(kind, (known = new Map()));
+                const key = ((from.x * 1e4 + from.y) * 1e4 + to.x) * 1e4 + to.y;
+                let found = known.get(key);
+                if (!found) {
+                    const distance = api.distance(from, to);
+                    const far = Math.max(0, distance - api.wellRadius(to));
+                    found = {
+                        distance,
+                        turns: distance === 0 ? 0 : Math.max(1, Math.ceil(far / ship.speed)),
+                        danger: distance === 0 ? null : api.danger(ship, from, to),
+                    };
+                    known.set(key, found);
+                }
+                return found;
+            }
+
+            // Verbrauch hängt je Schiff nur von Gesamtmasse und Strecke ab.
+            const burned = new Map();
+            function burn(ship, goods, fuel, distance) {
+                if (!(distance > 0)) return 0;
+                let known = burned.get(ship.id);
+                if (!known) burned.set(ship.id, (known = new Map()));
+                const key = distance * 1e6 + cargoOf(goods) + fuel;
+                let used = known.get(key);
+                if (used === undefined) {
+                    used = api.fuelUse(ship, goods, fuel, distance);
+                    if (used < fuel) known.set(key, used); // bei leerem Tank gekappt, gilt nur für diesen Fall
+                }
+                return used;
+            }
+
+            // Treibstoff, der vor der ersten Etappe im Tank sein muss.
+            function fuelFor(ship, parts) {
+                let need = 0;
+                for (const part of [...parts].reverse()) {
+                    if (part.distance === 0) continue;
+                    const most = burn(ship, part.goods, ship.tank, part.distance);
+                    if (most === 0) continue;
+                    if (need === 0) need = FUEL_RESERVE;
+                    need += burn(ship, part.goods, Math.min(ship.tank, need + most), part.distance);
+                }
+                return need;
+            }
+
+            // Wo wie viel getankt wird, oder null, wenn es nicht reicht. Am
+            // Ende muss das Schiff noch leer zurück oder dort tanken können.
+            function refuel(state, pickup, stops) {
+                const ship = state.ship;
+                const last = stops[stops.length - 1];
+                const start = pickup || state.place;
+                const trip = stops.map((stop) => ({ distance: stop.leg.distance, goods: stop.aboard }));
+                if (start && last.place !== start) {
+                    const back = { distance: leg(ship, last.place, start).distance, goods: last.left };
+                    if (last.place.fuel < fuelFor(ship, [back])) trip.push(back);
+                }
+                const list = [];
+                let fuel = state.fuel;
+                const here = state.place ? state.place.fuel : 0;
+                const take = (place, amount) => {
+                    if (amount > 0) list.push({ place, amount });
+                };
+                const tripNeed = fuelFor(ship, trip);
+                if (tripNeed > ship.tank) return null;
+                if (!pickup || pickup === state.place) {
+                    const missing = Math.max(0, tripNeed - fuel);
+                    if (missing > here) return null;
+                    take(state.place, missing);
+                    fuel += missing;
+                } else {
+                    const approach = { distance: leg(ship, state, pickup).distance, goods: state.hold };
+                    const first = fuelFor(ship, [approach]);
+                    // Fehlt am Ladeplatz Treibstoff, schon hier mehr mitnehmen.
+                    const want = Math.max(first, first + tripNeed - pickup.fuel);
+                    const missing = Math.max(0, Math.min(want, ship.tank) - fuel);
+                    const taken = Math.min(missing, here);
+                    fuel += taken;
+                    if (fuel < first) return null;
+                    fuel -= burn(ship, state.hold, fuel, approach.distance);
+                    const rest = Math.max(0, tripNeed - fuel);
+                    if (rest > pickup.fuel) return null;
+                    take(state.place, taken);
+                    take(pickup, rest);
+                    fuel += rest;
+                }
+                for (const stop of stops) fuel -= burn(ship, stop.aboard, fuel, stop.leg.distance);
+                return { list, left: Math.max(0, fuel) };
+            }
+
+            // ---------- eine Tour ----------
+
+            // Was dieses Ziel aus Bordbestand und Ladeplatz bekommt.
+            function allocate(place, tour) {
+                const goods = empty();
+                const fresh = empty();
+                let any = false;
+                let room = tour.room;
+                for (const g of place.order) {
+                    const want = wants(place, g);
+                    if (!(want > 0)) continue;
+                    const aboard = Math.min(want, tour.hold[g]);
+                    let extra = 0;
+                    if (tour.pickup && tour.pickup !== place) {
+                        const limit = g === "megacredits" ? MAX_SHIP_MC - tour.hold[g] - tour.loaded[g] : room;
+                        extra = Math.max(0, Math.min(want - aboard, limit, available(tour.pickup, g, tour.start) - tour.loaded[g]));
+                        extra = Math.floor(extra);
+                        if (g !== "megacredits") room -= extra;
+                    }
+                    goods[g] = aboard + extra;
+                    fresh[g] = extra;
+                    if (goods[g] > 0) any = true;
+                }
+                return any ? { goods, fresh } : null;
+            }
+
+            // Clans und Supplies an Bord, die am Ladeplatz Platz haben und
+            // sonst nur Laderaum und Treibstoff kosten.
+            function spareCargo(state, pickup) {
+                const goods = empty();
+                const { target, planet } = pickup.row;
+                goods.clans = Math.min(state.hold.clans, Math.max(0, target.capacity - planet.clans - pickup.got.clans - pickup.stored.clans));
+                goods.supplies = state.hold.supplies;
+                return cargoOf(goods) > 0 ? goods : null;
+            }
+
+            // Baut für Schiff und Ladeplatz (oder nur den Bordbestand) die
+            // beste Tour auf, Halt für Halt. "unloaded" wird vorher am
+            // Ladeplatz ausgeladen.
+            function bestTour(state, pickup, unloaded, takers) {
+                const ship = state.ship;
+                const approach = pickup ? leg(ship, state, pickup) : { turns: 0, distance: 0, danger: null };
+                if (approach.danger === "deadly") return null;
+                const start = state.turn + approach.turns;
+                if (start > settings.planTurns) return null;
+                const aboardAtStart = { ...state.hold };
+                if (unloaded) for (const g of GOODS) aboardAtStart[g] -= unloaded[g];
+                let tour = {
+                    pickup, start, approach, unloaded, hold: { ...aboardAtStart }, loaded: empty(),
+                    room: state.room + (unloaded ? cargoOf(unloaded) : 0), stops: [], value: 0, turns: approach.turns, mines: approach.danger === "mines", refuel: null, score: 0,
+                };
+                const refused = new Set();
+                while (tour.stops.length < MAX_STOPS) {
+                    const from = tour.stops.length ? tour.stops[tour.stops.length - 1].place : pickup || state;
+                    let best = null;
+                    for (const place of takers) {
+                        if (place === pickup || refused.has(place) || tour.stops.some((s) => s.place === place)) continue;
+                        const load = allocate(place, tour);
+                        if (!load) continue;
+                        const { goods, fresh } = load;
+                        const hop = leg(ship, from, place);
+                        if (hop.danger === "deadly") continue;
+                        const turn = state.turn + tour.turns + hop.turns;
+                        const mines = tour.mines || hop.danger === "mines";
+                        const extra = deliveryValue(place, goods, turn) * (hop.danger === "mines" ? MINE_PENALTY : 1);
+                        if (!(extra > 0)) continue;
+                        const turns = tour.turns + hop.turns;
+                        const score = (tour.value + extra) / Math.max(1, turns);
+                        if (tour.stops.length && extra / Math.max(1, hop.turns) < EXTRA_STOP * tour.score) continue;
+                        if (!best || score > best.score) best = { place, goods, fresh, hop, turn, turns, mines, value: tour.value + extra, score };
+                    }
+                    if (!best) break;
+
+                    // Neue Ware ist vom Ladeplatz an auch bei früheren Halten an Bord.
+                    const loaded = { ...tour.loaded };
+                    for (const g of GOODS) loaded[g] += best.fresh[g];
+                    const stops = [...tour.stops, { place: best.place, goods: best.goods, leg: best.hop, turn: best.turn }].map((s) => ({ ...s }));
+                    const aboard = { ...aboardAtStart };
+                    for (const g of GOODS) aboard[g] += loaded[g];
+                    for (const stop of stops) {
+                        stop.aboard = { ...aboard };
+                        for (const g of GOODS) aboard[g] -= stop.goods[g];
+                        stop.left = { ...aboard };
+                    }
+                    const fuel = refuel(state, pickup, stops);
+                    if (!fuel) {
+                        refused.add(best.place);
+                        state.shortOfFuel = true;
+                        continue;
+                    }
+                    const hold = { ...tour.hold };
+                    for (const g of GOODS) hold[g] -= best.goods[g] - best.fresh[g];
+                    tour = {
+                        ...tour, hold, loaded, stops, refuel: fuel, value: best.value, turns: best.turns, mines: best.mines,
+                        score: best.score, room: tour.room - cargoOf(best.fresh),
+                    };
+                }
+                return tour.stops.length && tour.score >= MIN_SCORE ? tour : null;
+            }
+
+            function bestFor(state) {
+                state.shortOfFuel = false;
+                const takers = all.filter((place) => GOODS.some((g) => wants(place, g) > 0));
+                const wanted = GOODS.filter((g) => takers.some((place) => wants(place, g) > 0));
+                let best = null;
+                const tryIt = (pickup, unloaded) => {
+                    const tour = bestTour(state, pickup, unloaded || null, takers);
+                    if (tour && (!best || tour.score > best.score)) best = tour;
+                };
+                if (wanted.some((g) => state.hold[g] > 0)) tryIt(null);
+                for (const place of all)
+                    if (wanted.some((g) => available(place, g, settings.planTurns) > 0)) {
+                        tryIt(place);
+                        const spare = spareCargo(state, place);
+                        if (spare) tryIt(place, spare);
+                    }
+                return best;
+            }
+
+            function commit(state, tour) {
+                const last = tour.stops[tour.stops.length - 1];
+                for (const { place, amount } of tour.refuel.list) place.fuel -= amount;
+                for (const g of GOODS) {
+                    if (tour.pickup) tour.pickup.taken[g] += tour.loaded[g];
+                    if (tour.unloaded) tour.pickup.stored[g] += tour.unloaded[g];
+                }
+                for (const stop of tour.stops) {
+                    for (const g of GOODS) stop.place.got[g] += stop.goods[g];
+                    incoming.push({ planet: stop.place.id, ship: state.ship.id, turn: stop.turn, goods: stop.goods, planned: true });
+                }
+                state.tours.push({ ...tour, from: { x: state.x, y: state.y, place: state.place }, begin: state.turn, end: last.turn });
+                state.room = state.room + cargoOf(state.hold) - cargoOf(last.left);
+                state.hold = { ...last.left };
+                state.fuel = tour.refuel.left;
+                state.turn = last.turn;
+                state.x = last.place.x;
+                state.y = last.place.y;
+                state.place = last.place;
+            }
+
+            // ---------- Ausgangslage der Schiffe ----------
+
+            const at = (point) => all.find((p) => api.distance(p, point) <= api.captureRadius(p)) || null;
+            const states = ships.map((ship) => {
+                const state = {
+                    ship, x: ship.x, y: ship.y, place: all.find((p) => api.distance(p, ship) === 0) || null,
+                    turn: 0, fuel: ship.fuel, hold: { ...empty(), ...ship.hold }, room: ship.room, tours: [], heading: null, usable: !ship.skip,
+                };
+                if (ship.speed <= 0) {
+                    state.usable = false;
+                    state.reason = "kein Antrieb";
+                } else if (ship.route.length) {
+                    // Schon unterwegs: Befehl gilt, Fracht zählt am Ziel mit.
+                    const end = ship.route[ship.route.length - 1];
+                    const place = at(end);
+                    let from = ship;
+                    for (const point of ship.route) {
+                        const distance = api.distance(from, point);
+                        state.turn += Math.max(1, Math.ceil(distance / Math.max(1, ship.currentSpeed)));
+                        state.fuel -= burn(ship, state.hold, Math.max(0, state.fuel), distance);
+                        from = point;
+                    }
+                    state.fuel = Math.max(0, state.fuel);
+                    state.heading = { point: end, place, turn: state.turn };
+                    if (!place) {
+                        state.usable = false;
+                        state.reason = "unterwegs zu einem fremden Ziel";
+                    } else {
+                        const goods = empty();
+                        for (const g of GOODS) goods[g] = Math.min(state.hold[g], wants(place, g));
+                        for (const g of GOODS) {
+                            place.got[g] += goods[g];
+                            state.hold[g] -= goods[g];
+                        }
+                        state.room += cargoOf(goods);
+                        if (GOODS.some((g) => goods[g] > 0))
+                            incoming.push({ planet: place.id, ship: ship.id, turn: state.turn, goods, planned: false });
+                        state.heading.goods = goods;
+                        state.x = place.x;
+                        state.y = place.y;
+                        state.place = place;
+                    }
+                }
+                if (ship.skip) state.reason = "von dir ausgelassen";
+                return state;
+            });
+
+            // ---------- Verteilen ----------
+
+            // Eine vergebene Tour mindert fast immer nur den Nutzen der übrigen.
+            // Deshalb wird nur das Schiff neu gerechnet, das gerade vorn liegt;
+            // Schiffe ohne Tour kommen erst am Schluss noch einmal dran.
+            const open = states.filter((s) => s.usable);
+            for (const state of open) state.rank = Infinity;
+            let round = 0;
+            while (open.length) {
+                let next = null;
+                for (const state of open)
+                    if ((state.rank > 0 || state.round !== round) && (!next || state.rank > next.rank)) next = state;
+                if (!next) break;
+                if (next.round !== round) {
+                    next.best = bestFor(next);
+                    next.rank = next.best ? next.best.score : 0;
+                    next.round = round;
+                    continue;
+                }
+                commit(next, next.best);
+                round++;
+                next.rank = Infinity;
+                if (next.tours.length >= MAX_TOURS || next.turn >= settings.planTurns) open.splice(open.indexOf(next), 1);
+            }
+            for (const state of states)
+                if (state.usable && !state.tours.length && !state.reason)
+                    state.reason = state.shortOfFuel ? "zu wenig Treibstoff für lohnende Touren" : "nichts Lohnendes in Reichweite";
+
+            const uncovered = {};
+            for (const place of all)
+                for (const g of GOODS) {
+                    const n = Math.max(0, (place.row.need[g] || 0) - place.got[g]);
+                    if (n > 0) uncovered[g] = (uncovered[g] || 0) + n;
+                }
+            return { states, incoming, uncovered };
+        }
+
+        return { plan };
+    }
+
     // Für Tests in Node; im Browser gibt es kein "module".
     if (typeof module !== "undefined" && module.exports) {
-        module.exports = { createPlanner, DEFAULT_SETTINGS, GOALS };
+        module.exports = { createPlanner, createTransport, DEFAULT_SETTINGS, GOALS };
         return;
     }
 
@@ -463,7 +887,15 @@
             !!vgap.pl && ["maxClans", "totalTax", "totalSuppliesOutput", "bovinoidOutput", "hasAmorphous", "starbaseCosts"]
                 .every((name) => isFn(vgap.pl[name]))],
         ["vgap.pred.nextTurnPlanet", () => !!vgap.pred && isFn(vgap.pred.nextTurnPlanet)],
-        ["vgap.map.selectPlanet", () => !!vgap.map && isFn(vgap.map.selectPlanet)],
+        ["vgap.map.selectPlanet / selectShip", () => !!vgap.map && isFn(vgap.map.selectPlanet) && isFn(vgap.map.selectShip)],
+        ["vgap.myships / getHull / getEngine", () => Array.isArray(vgap.myships) && isFn(vgap.getHull) && isFn(vgap.getEngine)],
+        ["vgap.getSphereDistance / getPath / getSpeed / getXV / getFuelUsage", () =>
+            ["getSphereDistance", "getPath", "getSpeed", "getXV", "getFuelUsage"].every((name) => isFn(vgap[name]))],
+        ["vgap.sh.freeCargo", () => !!vgap.sh && isFn(vgap.sh.freeCargo)],
+        ["vgap.deathPathSegment / allied / gameUsesWarpWells", () =>
+            isFn(vgap.deathPathSegment) && isFn(vgap.allied) && isFn(vgap.gameUsesWarpWells)],
+        ["vgap.map.draw / ctx / screenX / screenY", () =>
+            isFn(vgap.map.draw) && isFn(vgap.map.screenX) && isFn(vgap.map.screenY) && !!vgap.map.ctx],
     ];
 
     const game = {
@@ -495,8 +927,92 @@
         selectPlanet(id) {
             vgap.map.selectPlanet(id);
         },
+        selectShip(id) {
+            vgap.map.selectShip(id);
+        },
+        gameId() {
+            return (vgap.game && vgap.game.id) || 0;
+        },
+        nearestName(point) {
+            const p = vgap.planets.find((q) => vgap.getSphereDistance(q.x, q.y, point.x, point.y) <= 3);
+            return p ? p.id + " " + p.name : "(" + point.x + ", " + point.y + ")";
+        },
+        redraw() {
+            vgap.map.draw();
+        },
+        context() {
+            return vgap.map.ctx;
+        },
+        toScreen(point) {
+            return { x: vgap.map.screenX(point.x), y: vgap.map.screenY(point.y) };
+        },
         registerPlugin(hooks, name) {
             vgap.registerPlugin(hooks, name);
+        },
+
+        // Eigene Frachter: unbewaffnet, auf Wunsch auch andere Schiffe.
+        freighters(armedToo, skipped) {
+            const list = [];
+            for (const s of vgap.myships) {
+                if (!(s.id > 0)) continue;
+                const hull = vgap.getHull(s.hullid);
+                if (!hull || !(hull.cargo >= 20) || CONVERTER_HULLS.includes(s.hullid)) continue;
+                if (!armedToo && (hull.beams > 0 || hull.launchers > 0 || hull.fighterbays > 0)) continue;
+                if (s.mission === MISSION_TOW && s.mission1target > 0) continue;
+                const warp = bestWarp(s);
+                list.push({
+                    id: s.id, name: s.name || hull.name, hull: hull.name, x: s.x, y: s.y,
+                    warp, speed: warp > 0 ? vgap.getSpeed(warp, s.hullid) : 0, currentSpeed: vgap.getSpeed(s.warp, s.hullid),
+                    route: s.warp > 0 ? vgap.getPath(s).map((part) => ({ x: part.x2, y: part.y2 })) : [],
+                    fuel: s.neutronium, tank: hull.fueltank, room: Math.max(0, vgap.sh.freeCargo(s)),
+                    hold: Object.fromEntries(GOODS.map((g) => [g, Math.max(0, s[g] || 0)])),
+                    skip: skipped.has(s.id), raw: s,
+                });
+            }
+            return list;
+        },
+    };
+
+    const MISSION_TOW = 6;
+    const CONVERTER_HULLS = [104, 105]; // Raffinerie und Merlin wandeln ihre Fracht um
+
+    // Höchster Warp, den der Antrieb noch sparsam fliegt (Verbrauchswert nahe
+    // Warp² x 100).
+    function bestWarp(ship) {
+        const engine = vgap.getEngine(ship.engineid);
+        if (!engine) return 0;
+        for (let warp = 9; warp > 1; warp--) if (vgap.getXV(engine, warp) <= warp * warp * 100 * 1.2) return warp;
+        return 1;
+    }
+
+    // Abstand eines Punkts von der Strecke a-b.
+    function distanceToLine(p, a, b) {
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const t = dx || dy ? clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy), 0, 1) : 0;
+        return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
+    }
+
+    const travel = {
+        distance: (a, b) => vgap.getSphereDistance(a.x, a.y, b.x, b.y),
+        // Der Warpschacht zieht Schiffe bis 3 Lichtjahre Abstand an. 2 lässt Luft für Rundung.
+        wellRadius: (place) => (vgap.gameUsesWarpWells() && !(place.row.planet.debrisdisk > 0) ? 2 : 0),
+        captureRadius: (place) => (travel.wellRadius(place) ? 3 : 0),
+        fuelUse(ship, goods, fuel, distance) {
+            if (!(distance > 0)) return 0;
+            const copy = { ...ship.raw, mission: 0, mission1target: 0, friendlycode: "", warp: ship.warp, neutronium: fuel };
+            for (const g of GOODS) copy[g] = goods[g];
+            return vgap.getFuelUsage(0, 0, distance, 0, copy);
+        },
+        // "deadly": Sternhaufen, Schwarzes Loch, Trümmerfeld. "mines": bekanntes fremdes Minenfeld.
+        danger(ship, a, b) {
+            const end = {};
+            vgap.getSphereDistance(a.x, a.y, b.x, b.y, end); // am Kartenrand der kürzere Weg
+            const to = Number.isFinite(end.x) ? end : b;
+            if (vgap.deathPathSegment(vgap.getHull(ship.raw.hullid), a.x, a.y, to.x, to.y)) return "deadly";
+            const mines = (vgap.minefields || []).some((m) => m.ownerid !== vgap.player.id && m.units !== 0 &&
+                !vgap.allied(m.ownerid) && distanceToLine(m, a, to) < m.radius);
+            return mines ? "mines" : null;
         },
     };
 
@@ -526,6 +1042,13 @@
         ["selfHelpTurns", "Selbsthilfe: Züge ohne Lieferung", 0, 10],
         ["happinessFloor", "Zufriedenheit nie unter", 40, 100],
         ["minLoad", "Mengen erst zeigen ab", 1, 500],
+        ["baseReserve", "MC-Reserve je Sternenbasis", 0, 100000],
+        ["planTurns", "Touren beginnen bis Zug +", 0, 20],
+    ];
+
+    const FLAG_SETTINGS = [
+        ["armedToo", "Auch bewaffnete Schiffe als Frachter einplanen"],
+        ["drawLines", "Touren auf der Karte zeichnen"],
     ];
 
     function loadSettings() {
@@ -533,6 +1056,7 @@
         try {
             const stored = JSON.parse(localStorage.getItem(STORAGE_PREFIX + "settings")) || {};
             if (Object.prototype.hasOwnProperty.call(GOALS, stored.goal)) merged.goal = stored.goal;
+            for (const [key] of FLAG_SETTINGS) if (typeof stored[key] === "boolean") merged[key] = stored[key];
             for (const [key, , min, max] of NUMBER_SETTINGS)
                 if (Number.isFinite(stored[key])) merged[key] = clamp(Math.round(stored[key]), min, max);
         } catch (e) {
@@ -552,7 +1076,29 @@
     let settings = loadSettings();
     let compatible = true;
     let panel = null;
+    let view = "planets"; // oder "tours"
+    let current = null; // letzte Rechnung: { result, tours }
     const opened = new Set(); // aufgeklappte Planeten
+
+    // Ausgelassene Schiffe, je Spiel gemerkt.
+    const skipKey = () => STORAGE_PREFIX + "skip:" + game.gameId();
+    function loadSkipped() {
+        try {
+            const ids = JSON.parse(localStorage.getItem(skipKey()));
+            return new Set(Array.isArray(ids) ? ids.filter(Number.isInteger) : []);
+        } catch (e) {
+            return new Set();
+        }
+    }
+    function toggleSkipped(id) {
+        const skipped = loadSkipped();
+        if (!skipped.delete(id)) skipped.add(id);
+        try {
+            localStorage.setItem(skipKey(), JSON.stringify([...skipped]));
+        } catch (e) {
+            // Speicher voll oder gesperrt
+        }
+    }
 
     // ---------- Anzeige ----------
 
@@ -583,7 +1129,9 @@
         return list;
     }
 
-    function rowHtml(row) {
+    const when = (turn) => (turn === 0 ? "jetzt" : turn === 1 ? "in 1 Zug" : "in " + turn + " Zügen");
+
+    function rowHtml(row, deliveries) {
         const p = row.planet;
         const actions = actionsOf(row);
         const line = (label, text, cls) => "<div class='gp-line" + (cls ? " " + cls : "") + "'><b>" + label + "</b> " + escapeHtml(text) + "</div>";
@@ -595,6 +1143,8 @@
         for (const b of row.brakes.slice(0, opened.has(p.id) ? undefined : 1)) html += line("Bremse", b.text, "gp-" + b.kind);
         if (has(row.need)) html += line("Fehlt", amounts(row.need), "gp-need");
         if (has(row.surplus)) html += line("Übrig", amounts(row.surplus), "gp-surplus");
+        for (const d of deliveries.filter((d) => d.planet === p.id))
+            html += line(d.planned ? "Geplant" : "Unterwegs", amounts(d.goods) + " mit Schiff " + d.ship + ", " + when(d.turn));
         if (actions.length) html += line("Vorschlag", actions.join(", "));
         if (opened.has(p.id)) {
             html += line("Clans", p.clans + " (Wachstum ohne Steuer +" + row.growth + "), Ziel " + row.target.clans + ", Klima trägt " + row.target.capacity);
@@ -606,16 +1156,42 @@
         return html + "</div>";
     }
 
-    function renderResults() {
-        const box = panel.querySelector("#gp-results");
-        const say = (text) => (box.innerHTML = "<div class='gp-empty'>" + escapeHtml(text) + "</div>");
-        if (!compatible) return void (box.innerHTML = "");
-        if (!game.ready()) return void say("Erst ein Spiel öffnen.");
-        if (game.inHistory()) return void say("Ein vergangener Zug ist offen. Die Planung gilt nur für den aktuellen Zug.");
-        if (game.isHorwasp()) return void say("Die Horwasp wirtschaften anders (keine Steuern, Fabriken und Minen). Dafür rechnet das Skript nicht.");
+    // Rechnet neu. Gibt einen Hinweistext zurück, wenn es nichts zu rechnen gibt.
+    function calculate() {
+        current = null;
+        if (!compatible) return "";
+        if (!game.ready()) return "Erst ein Spiel öffnen.";
+        if (game.inHistory()) return "Ein vergangener Zug ist offen. Die Planung gilt nur für den aktuellen Zug.";
+        if (game.isHorwasp()) return "Die Horwasp wirtschaften anders (keine Steuern, Fabriken und Minen). Dafür rechnet das Skript nicht.";
+        const result = createPlanner(formulas, settings).analyseAll(game.planets());
+        for (const f of result.failed) console.warn("[" + PLUGIN_NAME + "] Planet " + f.planet.id, f.error);
+        let tours = null;
+        try {
+            tours = createTransport(travel, settings).plan(result.rows, game.freighters(settings.armedToo, loadSkipped()));
+        } catch (e) {
+            console.warn("[" + PLUGIN_NAME + "] Tourenplanung", e);
+        }
+        current = { result, tours };
+        return null;
+    }
 
-        const { rows, totals, nextBase, failed } = createPlanner(formulas, settings).analyseAll(game.planets());
-        for (const f of failed) console.warn("[" + PLUGIN_NAME + "] Planet " + f.planet.id, f.error);
+    let message = ""; // Hinweis statt Ergebnis
+    function renderResults() {
+        message = calculate();
+        renderView();
+    }
+
+    function renderView() {
+        const box = panel.querySelector("#gp-results");
+        for (const button of panel.querySelectorAll("[data-view]")) button.classList.toggle("gp-active", button.getAttribute("data-view") === view);
+        if (message !== null) box.innerHTML = message ? "<div class='gp-empty'>" + escapeHtml(message) + "</div>" : "";
+        else box.innerHTML = view === "tours" ? toursHtml() : planetsHtml();
+        if (compatible && game.ready()) game.redraw();
+    }
+
+    function planetsHtml() {
+        const { rows, totals, nextBase, failed } = current.result;
+        const deliveries = current.tours ? current.tours.incoming : [];
         const needy = rows.filter((r) => r.gain > 0 || r.brakes.some((b) => b.kind === "danger" || b.kind === "happy") ||
             Object.values(r.need).some((n) => n > 0));
         const rest = rows.filter((r) => !needy.includes(r));
@@ -625,12 +1201,130 @@
         if (nextBase)
             html += "<div><b>Nächste Sternenbasis</b> " + escapeHtml(nextBase.planet.id + " " + nextBase.planet.name + ", fehlt: " + amounts(nextBase.base)) + "</div>";
         html += "</div>";
-        const group = (title, list) => (list.length ? "<div class='gp-title'>" + title + " (" + list.length + ")</div>" + list.map(rowHtml).join("") : "");
+        const group = (title, list) => (list.length ? "<div class='gp-title'>" + title + " (" + list.length + ")</div>" +
+            list.map((r) => rowHtml(r, deliveries)).join("") : "");
         html += group("Braucht etwas", needy) + group("Läuft", rest);
         if (!rows.length && !failed.length) html += "<div class='gp-empty'>Keine eigenen Planeten.</div>";
         if (failed.length)
             html += "<div class='gp-failed'>Nicht berechnet: " + escapeHtml(failed.map((f) => f.planet.id).join(", ")) + " (siehe Browser-Konsole).</div>";
-        box.innerHTML = html;
+        return html;
+    }
+
+    // ---------- Touren ----------
+
+    const placeName = (place) => place.id + " " + (place.name || "");
+
+    function tourHtml(state, tour, index) {
+        const fuelAt = (place) => {
+            const found = tour.refuel.list.find((f) => f.place === place);
+            return found ? found.amount + " Neu tanken" : "";
+        };
+        const step = (turn, text) => "<div class='gp-step'><b>" + (turn === 0 ? "Jetzt" : "Zug +" + turn) + "</b> " + escapeHtml(text) + "</div>";
+        const has = (goods) => GOODS.some((g) => goods[g] > 0);
+        const flight = (hop, place) => " → Warp " + state.ship.warp + " nach " + placeName(place) + " (" + Math.round(hop.distance) + " Lj)";
+        let html = "";
+        let turn = tour.begin;
+        let doing = [];
+        let where = tour.from.place;
+        const start = tour.pickup || where;
+        if (where && where !== start) doing.push(fuelAt(where));
+        if (tour.pickup && tour.approach.distance > 0) {
+            html += step(turn, doing.filter(Boolean).join(", ") + flight(tour.approach, tour.pickup));
+            turn = tour.start;
+            doing = [];
+        }
+        where = start;
+        if (tour.unloaded) doing.push("bei " + placeName(tour.pickup) + " ausladen: " + amounts(tour.unloaded));
+        if (has(tour.loaded)) doing.push("bei " + placeName(tour.pickup) + " laden: " + amounts(tour.loaded));
+        else doing.push("Fracht an Bord ausliefern");
+        if (where) doing.push(fuelAt(where));
+        for (const stop of tour.stops) {
+            if (stop.leg.distance > 0) {
+                html += step(turn, doing.filter(Boolean).join(", ") + flight(stop.leg, stop.place));
+                doing = [];
+            }
+            turn = stop.turn;
+            doing.push("bei " + placeName(stop.place) + " abladen: " + amounts(stop.goods));
+        }
+        html += step(turn, doing.filter(Boolean).join(", "));
+        const last = tour.stops[tour.stops.length - 1];
+        if (has(last.left)) html += "<div class='gp-step'><b>An Bord bleibt</b> " + escapeHtml(amounts(last.left)) + "</div>";
+        if (tour.mines) html += "<div class='gp-step gp-danger'>Führt durch ein fremdes Minenfeld</div>";
+        return "<div class='gp-tour" + (index ? " gp-later" : "") + "'>" +
+            (index ? "<div class='gp-step'><b>" + (index + 1) + ". Tour</b></div>" : "") + html + "</div>";
+    }
+
+    function shipHtml(state) {
+        const s = state.ship;
+        let html = "<div class='gp-planet' data-ship='" + Number(s.id) + "'><div class='gp-head'>" +
+            "<span class='gp-name' title='Auf der Karte zeigen'>" + escapeHtml("Schiff " + s.id + " " + s.name) + "</span>" +
+            (state.tours.length ? "<span class='gp-gain' title='Geschätzter Nutzen der ersten Tour je Flugzug, in MC'>" +
+                Math.round(state.tours[0].score) + "/Zug</span>" : "") +
+            "<button class='gp-skip'>" + (s.skip ? "einplanen" : "auslassen") + "</button></div>";
+        if (state.heading) {
+            const goods = state.heading.goods;
+            html += "<div class='gp-step'><b>Unterwegs</b> nach " +
+                escapeHtml(state.heading.place ? placeName(state.heading.place) : game.nearestName(state.heading.point)) + ", Ankunft " + when(state.heading.turn) +
+                (goods && GOODS.some((g) => goods[g] > 0) ? ", bringt " + escapeHtml(amounts(goods)) : "") + "</div>";
+        }
+        html += state.tours.map((tour, i) => tourHtml(state, tour, i)).join("");
+        if (state.reason && !state.tours.length) html += "<div class='gp-step gp-empty'>" + escapeHtml(state.reason) + "</div>";
+        return html + "</div>";
+    }
+
+    function toursHtml() {
+        if (!current.tours) return "<div class='gp-failed'>Die Tourenplanung ist fehlgeschlagen (siehe Browser-Konsole).</div>";
+        const { states, uncovered } = current.tours;
+        if (!states.length) return "<div class='gp-empty'>Keine Frachter. Bewaffnete Schiffe lassen sich in den Einstellungen dazunehmen.</div>";
+        const now = states.filter((s) => s.tours.length && s.tours[0].begin === 0);
+        const later = states.filter((s) => s.tours.length && s.tours[0].begin > 0);
+        const none = states.filter((s) => !s.tours.length);
+        const byScore = (a, b) => b.tours[0].score - a.tours[0].score;
+        const group = (title, list) => (list.length ? "<div class='gp-title'>" + title + " (" + list.length + ")</div>" + list.map(shipHtml).join("") : "");
+        return "<div class='gp-total'><b>Bleibt offen</b> " + escapeHtml(amounts(uncovered)) + "</div>" +
+            group("Diesen Zug losschicken", now.sort(byScore)) + group("Nach der Ankunft", later.sort((a, b) => a.tours[0].begin - b.tours[0].begin)) +
+            group("Ohne Tour", none);
+    }
+
+    // Erste Tour kräftig, weitere blass; Leerflüge gestrichelt.
+    function drawTours() {
+        if (!compatible || !settings.drawLines || !current || !current.tours || view !== "tours" || !game.ready() || game.inHistory()) return;
+        const ctx = game.context();
+        ctx.save();
+        ctx.lineWidth = 2;
+        const line = (a, b, dashed) => {
+            const from = game.toScreen(a);
+            const to = game.toScreen(b);
+            const length = Math.hypot(to.x - from.x, to.y - from.y);
+            if (!(length > 1)) return;
+            ctx.setLineDash(dashed ? [6, 5] : []);
+            ctx.beginPath();
+            ctx.moveTo(from.x, from.y);
+            ctx.lineTo(to.x, to.y);
+            ctx.stroke();
+            const angle = Math.atan2(to.y - from.y, to.x - from.x);
+            const x = from.x + (to.x - from.x) * 0.55;
+            const y = from.y + (to.y - from.y) * 0.55;
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.moveTo(x + 7 * Math.cos(angle), y + 7 * Math.sin(angle));
+            ctx.lineTo(x + 6 * Math.cos(angle + 2.5), y + 6 * Math.sin(angle + 2.5));
+            ctx.lineTo(x + 6 * Math.cos(angle - 2.5), y + 6 * Math.sin(angle - 2.5));
+            ctx.closePath();
+            ctx.fill();
+        };
+        for (const state of current.tours.states)
+            state.tours.forEach((tour, i) => {
+                ctx.globalAlpha = i ? 0.35 : 0.95;
+                ctx.strokeStyle = ctx.fillStyle = tour.mines ? "#ff7b7b" : "#7fdc8f";
+                if (tour.pickup) line(tour.from, tour.pickup, true);
+                let from = tour.pickup || tour.from;
+                for (const stop of tour.stops) {
+                    line(from, stop.place, false);
+                    from = stop.place;
+                }
+            });
+        ctx.restore();
     }
 
     function renderSettings() {
@@ -638,7 +1332,8 @@
             "<option value='" + key + "'" + (key === settings.goal ? " selected" : "") + ">" + escapeHtml(g.label) + "</option>").join("");
         panel.querySelector("#gp-settings").innerHTML = NUMBER_SETTINGS.map(([key, label, min, max]) =>
             "<label>" + escapeHtml(label) + " <input type='number' min='" + min + "' max='" + max + "' data-setting='" + key +
-            "' value='" + settings[key] + "'></label>").join("") + "<button id='gp-defaults'>Vorgaben</button>";
+            "' value='" + settings[key] + "'></label>").join("") + FLAG_SETTINGS.map(([key, label]) => "<label>" + escapeHtml(label) + " <input type='checkbox' data-flag='" + key + "'" +
+            (settings[key] ? " checked" : "") + "></label>").join("") + "<button id='gp-defaults'>Vorgaben</button>";
     }
 
     // ---------- gemeinsame Knopfleiste ----------
@@ -720,6 +1415,9 @@
 #gp-panel .gp-happy, #gp-panel .gp-need { color: #ffcc66; }
 #gp-panel .gp-surplus { color: #7fdc8f; }
 #gp-panel .gp-empty { color: #aab; }
+#gp-panel .gp-active { border-color: #7fd4ff; color: #7fd4ff; }
+#gp-panel .gp-tour { margin-top: 3px; }
+#gp-panel .gp-later { opacity: 0.65; }
 #gp-settings { display: none; border: 1px solid #445; border-radius: 3px; padding: 6px; margin-bottom: 8px; }
 #gp-settings label { display: flex; justify-content: space-between; margin-bottom: 4px; }
 #gp-settings input { width: 60px; }
@@ -738,7 +1436,8 @@
 
         panel = document.createElement("div");
         panel.id = "gp-panel";
-        panel.innerHTML = "<div id='gp-compat'></div><div class='gp-bar'><select id='gp-goal' title='Ziel der Planung'></select>" +
+        panel.innerHTML = "<div id='gp-compat'></div><div class='gp-bar'><button data-view='planets'>Planeten</button>" +
+            "<button data-view='tours'>Touren</button></div><div class='gp-bar'><select id='gp-goal' title='Ziel der Planung'></select>" +
             "<button id='gp-refresh'>Neu berechnen</button><button id='gp-settings-toggle'>Einstellungen</button>" +
             "<button id='gp-close'>Schließen</button></div><div id='gp-settings'></div><div id='gp-results'></div>";
         document.body.appendChild(panel);
@@ -762,6 +1461,11 @@
                 settings.goal = e.target.value;
                 return change();
             }
+            const flag = e.target.getAttribute("data-flag");
+            if (FLAG_SETTINGS.some(([key]) => key === flag)) {
+                settings[flag] = e.target.checked;
+                return change();
+            }
             const row = NUMBER_SETTINGS.find(([key]) => key === e.target.getAttribute("data-setting"));
             if (!row) return;
             const value = parseInt(e.target.value, 10);
@@ -783,8 +1487,28 @@
                 renderSettings();
                 return change();
             }
+            const wanted = e.target.getAttribute("data-view");
+            if (wanted) {
+                view = wanted;
+                panel.scrollTop = 0;
+                return void renderView();
+            }
             const item = e.target.closest(".gp-planet");
             if (!item || !compatible) return;
+            const shipId = Number(item.getAttribute("data-ship"));
+            if (shipId) {
+                if (e.target.classList.contains("gp-skip")) {
+                    toggleSkipped(shipId);
+                    renderResults();
+                } else if (e.target.classList.contains("gp-name")) {
+                    try {
+                        game.selectShip(shipId);
+                    } catch (err) {
+                        console.warn("[" + PLUGIN_NAME + "] Schiff " + shipId + " nicht auswählbar", err);
+                    }
+                }
+                return;
+            }
             const planetId = Number(item.getAttribute("data-id"));
             if (e.target.classList.contains("gp-more")) {
                 if (!opened.delete(planetId)) opened.add(planetId);
@@ -824,13 +1548,14 @@
         };
         const newTurn = () => {
             opened.clear();
+            current = null; // die alten Touren gelten nicht mehr
             show();
             if (panel.style.display === "block") renderResults();
         };
         const nothing = () => {};
         game.registerPlugin({
             processload: newTurn, loadmap: show, showmap: show, showdashboard: hide,
-            loaddashboard: nothing, showsummary: nothing, draw: nothing,
+            loaddashboard: nothing, showsummary: nothing, draw: drawTours,
             loadplanet: nothing, loadstarbase: nothing, loadship: nothing,
         }, PLUGIN_NAME);
         onGameExit(hide);
